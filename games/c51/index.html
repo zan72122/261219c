@@ -1,0 +1,3216 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>さわらない とき だけ はたらく ひと</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #2a1e17;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", "Yu Gothic", sans-serif;
+  }
+  canvas {
+    display: block;
+    background-color: #fff8ee;
+    box-shadow: 0 12px 42px rgba(0, 0, 0, 0.55);
+    border-radius: 12px;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 2020 横画面 (4:3系) フルワイド論理キャンバス
+  const W = 1280;
+  const H = 960;
+  let scale = 1;
+
+  function resize() {
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    scale = Math.min(ww / W, wh / H);
+    canvas.style.width = Math.floor(W * scale) + 'px';
+    canvas.style.height = Math.floor(H * scale) + 'px';
+    canvas.width = Math.floor(W * dpr);
+    canvas.height = Math.floor(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================
+  // Web Audio API (外部ファイル不使用・絵本のような優しい効果音)
+  // =========================================================
+  let audioCtx = null;
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+  }
+
+  function playTone(freq, dur, type = 'sine', vol = 0.08, slideTo = null, delay = 0) {
+    if (!audioCtx || audioCtx.state !== 'running') return;
+    const now = audioCtx.currentTime + delay;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
+    if (slideTo) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), now + dur);
+    }
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(vol, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }
+
+  function sfxTopple(chainIndex = 0) {
+    const base = Math.max(150, 410 - chainIndex * 18);
+    playTone(base, 0.16, 'triangle', 0.12, base * 0.54);
+  }
+  function sfxShock() {
+    playTone(390, 0.17, 'sawtooth', 0.08, 250, 0);
+    playTone(255, 0.27, 'sawtooth', 0.08, 165, 0.15);
+  }
+  function sfxCrayonX() {
+    playTone(220, 0.14, 'square', 0.06, 140, 0.14);
+    playTone(195, 0.16, 'square', 0.06, 120, 0.32);
+  }
+  function sfxHeartUp() {
+    playTone(523.25, 0.14, 'sine', 0.08, null, 0);
+    playTone(659.25, 0.18, 'sine', 0.08, null, 0.09);
+    playTone(783.99, 0.22, 'sine', 0.07, null, 0.18);
+  }
+  function sfxStageChime() {
+    playTone(523.25, 0.14, 'triangle', 0.08, null, 0);
+    playTone(659.25, 0.14, 'triangle', 0.08, null, 0.11);
+    playTone(783.99, 0.18, 'triangle', 0.09, null, 0.22);
+    playTone(1046.5, 0.32, 'sine', 0.09, null, 0.34);
+  }
+  function sfxWorkPop() {
+    const notes = [523.25, 587.33, 659.25, 783.99, 880];
+    const f = notes[Math.floor(Math.random() * notes.length)];
+    playTone(f, 0.12, 'sine', 0.06, f * 1.14);
+  }
+
+  // =========================================================
+  // 画面いっぱいに広げた部屋と庭の区画・物量定義
+  // ・小さな人形の子: 1人 (約152pxの大きな絵・動作がはっきり見える)
+  // ・家具: 14個 (12個以上・すべて大きく種類が分かる絵)
+  // ・掃除・料理・庭の道具: 13種 (10種以上)
+  // ・植物・花: 22個 (15個以上・大きく咲いて残る)
+  // ・触ると倒れる物: 24個 (20個以上・24種すべて異なる大きな絵)
+  // ・飾り: 18個 (15個以上)
+  // =========================================================
+
+  // 部屋(x:14..780)と庭(x:780..1266)の全10区画
+  // 完成すると床のツヤ光・料理のごちそう・満開の花壇がずっと残る
+  const ZONES = [
+    { id: 0, name: 'living',   x: 250, y: 470, w: 265, h: 255, unlocked: true,  completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 1, name: 'kitchen',  x: 515, y: 280, w: 260, h: 240, unlocked: true,  completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 2, name: 'dining',   x: 515, y: 520, w: 260, h: 245, unlocked: true,  completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 3, name: 'gardenNW', x: 795, y: 315, w: 230, h: 255, unlocked: true,  completed: false, sheen: 0, flash: 0, area: 'garden' },
+    { id: 4, name: 'hearth',   x: 18,  y: 280, w: 232, h: 245, unlocked: true,  completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 5, name: 'sunroom',  x: 18,  y: 765, w: 757, h: 175, unlocked: false, completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 6, name: 'gardenSW', x: 795, y: 570, w: 230, h: 365, unlocked: false, completed: false, sheen: 0, flash: 0, area: 'garden' },
+    { id: 7, name: 'bedroom',  x: 18,  y: 525, w: 232, h: 240, unlocked: false, completed: false, sheen: 0, flash: 0, area: 'room' },
+    { id: 8, name: 'gardenNE', x: 1025, y: 315, w: 235, h: 255, unlocked: false, completed: false, sheen: 0, flash: 0, area: 'garden' },
+    { id: 9, name: 'gardenSE', x: 1025, y: 570, w: 235, h: 365, unlocked: false, completed: false, sheen: 0, flash: 0, area: 'garden' }
+  ];
+
+  // 13種の仕事道具 (見守り蓄積でどんどん解放されて壁ラックに大きく並ぶ)
+  const TOOLS = [
+    { id: 0,  kind: 'broom',      unlocked: true,  pop: 0 }, // 1. 大きなほうき
+    { id: 1,  kind: 'knife',      unlocked: true,  pop: 0 }, // 2. 料理包丁
+    { id: 2,  kind: 'watering',   unlocked: true,  pop: 0 }, // 3. 赤いじょうろ
+    { id: 3,  kind: 'ladle',      unlocked: true,  pop: 0 }, // 4. おたま
+    { id: 4,  kind: 'pot',        unlocked: true,  pop: 0 }, // 5. 両手鍋
+    { id: 5,  kind: 'dustpan',    unlocked: false, pop: 0 }, // 6. ちりとり
+    { id: 6,  kind: 'trowel',     unlocked: false, pop: 0 }, // 7. 園芸スコップ
+    { id: 7,  kind: 'duster',     unlocked: false, pop: 0 }, // 8. ふわふわはたき
+    { id: 8,  kind: 'board',      unlocked: false, pop: 0 }, // 9. まな板
+    { id: 9,  kind: 'seeds',      unlocked: false, pop: 0 }, // 10. お花の種袋
+    { id: 10, kind: 'mop',        unlocked: false, pop: 0 }, // 11. 床磨きモップ
+    { id: 11, kind: 'pan',        unlocked: false, pop: 0 }, // 12. 目玉焼きフライパン
+    { id: 12, kind: 'bucketTool', unlocked: false, pop: 0 }  // 13. 水色掃除バケツ
+  ];
+
+  // 14個の大きな家具
+  const FURNITURE = [
+    { id: 1,  type: 'bookshelf',   x: 88,   y: 325, zone: 4 }, // 1. 大きな絵本棚
+    { id: 2,  type: 'fireplace',   x: 205,  y: 330, zone: 4 }, // 2. レンガの暖炉
+    { id: 3,  type: 'wardrobe',    x: 82,   y: 565, zone: 7 }, // 3. 木の洋服ダンス
+    { id: 4,  type: 'bed',         x: 138,  y: 705, zone: 7 }, // 4. ふかふかベッド
+    { id: 5,  type: 'sofa',        x: 365,  y: 535, zone: 0 }, // 5. 緑のワイドソファ
+    { id: 6,  type: 'sidetable',   x: 478,  y: 548, zone: 0 }, // 6. 丸サイドテーブル
+    { id: 7,  type: 'kitchen',     x: 600,  y: 348, zone: 1 }, // 7. 大きなキッチン＆コンロ台
+    { id: 8,  type: 'cupboard',    x: 728,  y: 338, zone: 1 }, // 8. 食器棚
+    { id: 9,  type: 'diningtable', x: 635,  y: 655, zone: 2 }, // 9. ごちそうダイニングテーブル
+    { id: 10, type: 'chairL',      x: 536,  y: 660, zone: 2 }, // 10. ダイニング椅子(左)
+    { id: 11, type: 'chairR',      x: 734,  y: 660, zone: 2 }, // 11. ダイニング椅子(右)
+    { id: 12, type: 'coatrack',    x: 315,  y: 865, zone: 5 }, // 12. 帽子とマフラーのコート掛け
+    { id: 13, type: 'greenhouse',  x: 1142, y: 365, zone: 8 }, // 13. 庭の温室シェルフ
+    { id: 14, type: 'bench',       x: 1145, y: 505, zone: 8 }  // 14. 庭のウッドベンチ
+  ];
+
+  // 18個の飾り
+  const DECORATIONS = [
+    { id: 1,  type: 'windowL',     x: 330,  y: 175 }, // 1. 左の大きな窓とカーテン
+    { id: 2,  type: 'windowR',     x: 605,  y: 175 }, // 2. 右の大きな窓とカーテン
+    { id: 3,  type: 'wallclock',   x: 468,  y: 175 }, // 3. 大きな振り子壁時計
+    { id: 4,  type: 'painting1',   x: 135,  y: 178 }, // 4. 山と太陽の風景画
+    { id: 5,  type: 'painting2',   x: 728,  y: 180 }, // 5. 赤いお花の額絵
+    { id: 6,  type: 'garland',     x: 390,  y: 108 }, // 6. カラフル三角ガーランド
+    { id: 7,  type: 'ceilinglamp', x: 390,  y: 135 }, // 7. 天井ペンダントランプ
+    { id: 8,  type: 'roundrug',    x: 375,  y: 638 }, // 8. リビングの大判丸ラグ
+    { id: 9,  type: 'kitchenmat',  x: 608,  y: 440 }, // 9. キッチンチェックマット
+    { id: 10, type: 'cushionRed',  x: 325,  y: 520 }, // 10. 赤いふかふかクッション
+    { id: 11, type: 'cushionStar', x: 405,  y: 520 }, // 11. 星柄クッション
+    { id: 12, type: 'candles',     x: 205,  y: 262 }, // 12. 暖炉の上のキャンドル
+    { id: 13, type: 'musicbox',    x: 215,  y: 602 }, // 13. 金色のオルゴール箱
+    { id: 14, type: 'doormat',     x: 420,  y: 900 }, // 14. 玄関ウェルカムマット
+    { id: 15, type: 'fence',       x: 980,  y: 278 }, // 15. 庭の白い木の柵
+    { id: 16, type: 'stonepath',   x: 910,  y: 550 }, // 16. 庭の丸石の小道
+    { id: 17, type: 'gardenlamp',  x: 1218, y: 635 }, // 17. 大きなガーデン街灯
+    { id: 18, type: 'butterflies', x: 960,  y: 440 }  // 18. 舞う蝶々と夜の蛍
+  ];
+
+  // 22個の大きな植物・花 (室内鉢植え4個 + 庭の大輪の花18株)
+  const plants = [
+    // 室内の大きな観葉植物 4鉢
+    { id: 1,  kind: 'monstera',  x: 92,   y: 885, indoor: true,  bloom: 1.0, color: '#43a047', phase: 0.2, zone: 5 },
+    { id: 2,  kind: 'cactus',    x: 204,  y: 895, indoor: true,  bloom: 1.0, color: '#66bb6a', phase: 1.1, zone: 5 },
+    { id: 3,  kind: 'pothos',    x: 545,  y: 892, indoor: true,  bloom: 1.0, color: '#2e7d32', phase: 2.0, zone: 5 },
+    { id: 4,  kind: 'geranium',  x: 685,  y: 888, indoor: true,  bloom: 1.0, color: '#ff5252', phase: 2.8, zone: 5 },
+    // 庭・北西花壇 6株 (大きなチューリップ・パンジー)
+    { id: 5,  kind: 'tulip',     x: 836,  y: 398, indoor: false, bloom: 0.35, color: '#ff5252', phase: 0.4, zone: 3 },
+    { id: 6,  kind: 'tulip',     x: 906,  y: 390, indoor: false, bloom: 1.0,  color: '#ffca28', phase: 1.3, zone: 3 },
+    { id: 7,  kind: 'tulip',     x: 976,  y: 400, indoor: false, bloom: 0.30, color: '#ff80ab', phase: 2.1, zone: 3 },
+    { id: 8,  kind: 'pansy',     x: 842,  y: 486, indoor: false, bloom: 0.30, color: '#ab47bc', phase: 0.9, zone: 3 },
+    { id: 9,  kind: 'pansy',     x: 912,  y: 494, indoor: false, bloom: 0.40, color: '#ffa726', phase: 1.7, zone: 3 },
+    { id: 10, kind: 'tulip',     x: 980,  y: 486, indoor: false, bloom: 0.30, color: '#ff1744', phase: 2.6, zone: 3 },
+    // 庭・南西花壇 6株 (大きなひまわり・バラ)
+    { id: 11, kind: 'sunflower', x: 836,  y: 660, indoor: false, bloom: 0.30, color: '#fdd835', phase: 0.5, zone: 6 },
+    { id: 12, kind: 'rose',      x: 908,  y: 652, indoor: false, bloom: 0.30, color: '#ec407a', phase: 1.4, zone: 6 },
+    { id: 13, kind: 'sunflower', x: 980,  y: 662, indoor: false, bloom: 0.30, color: '#fdd835', phase: 2.3, zone: 6 },
+    { id: 14, kind: 'rose',      x: 840,  y: 762, indoor: false, bloom: 0.30, color: '#ef5350', phase: 1.0, zone: 6 },
+    { id: 15, kind: 'sunflower', x: 914,  y: 772, indoor: false, bloom: 0.30, color: '#ffee58', phase: 1.8, zone: 6 },
+    { id: 16, kind: 'rose',      x: 982,  y: 760, indoor: false, bloom: 0.30, color: '#f06292', phase: 2.9, zone: 6 },
+    // 庭・南東花壇 6株 (ラベンダー・デイジー・ゆり)
+    { id: 17, kind: 'lavender',  x: 1066, y: 695, indoor: false, bloom: 0.30, color: '#9575cd', phase: 0.7, zone: 9 },
+    { id: 18, kind: 'daisy',     x: 1134, y: 688, indoor: false, bloom: 0.30, color: '#4fc3f7', phase: 1.6, zone: 9 },
+    { id: 19, kind: 'lily',      x: 1202, y: 700, indoor: false, bloom: 0.30, color: '#fff59d', phase: 2.4, zone: 9 },
+    { id: 20, kind: 'daisy',     x: 1070, y: 808, indoor: false, bloom: 0.30, color: '#81d4fa', phase: 1.2, zone: 9 },
+    { id: 21, kind: 'lavender',  x: 1140, y: 816, indoor: false, bloom: 0.30, color: '#b39ddb', phase: 2.0, zone: 9 },
+    { id: 22, kind: 'lily',      x: 1206, y: 805, indoor: false, bloom: 0.30, color: '#ffffff', phase: 3.0, zone: 9 }
+  ];
+
+  // 24個の触ると倒れる物 (すべて固有の大きなイラスト・隣同士がドミノ連鎖する配置)
+  const toppleDefs = [
+    { type: 'blocksA',   x: 120,  y: 472 }, // 1. 3段積み木のお城
+    { type: 'horse',     x: 202,  y: 468 }, // 2. 木馬のおもちゃ
+    { type: 'yarn',      x: 282,  y: 458 }, // 3. 毛糸玉のかご
+    { type: 'teddy',     x: 364,  y: 452 }, // 4. リボンのくまぬいぐるみ
+    { type: 'vaseBlue',  x: 448,  y: 462 }, // 5. 一輪挿しの青い花瓶
+    { type: 'honey',     x: 525,  y: 482 }, // 6. はちみつ壺
+    { type: 'herbJar',   x: 604,  y: 486 }, // 7. 葉っぱ入りハーブ瓶
+    { type: 'jam',       x: 684,  y: 482 }, // 8. イチゴジャム瓶
+    { type: 'milk',      x: 742,  y: 548 }, // 9. 白い大きなミルク瓶
+    { type: 'plates',    x: 668,  y: 565 }, // 10. 重なった色皿タワー
+    { type: 'teapot',    x: 586,  y: 568 }, // 11. 水玉ティーポット
+    { type: 'teacup',    x: 504,  y: 590 }, // 12. カップ＆ソーサー
+    { type: 'apples',    x: 432,  y: 642 }, // 13. 山盛りリンゴかご
+    { type: 'bookstack', x: 345,  y: 665 }, // 14. 絵本の積み重ね
+    { type: 'alarm',     x: 262,  y: 675 }, // 15. ベル付き目覚まし時計
+    { type: 'train',     x: 206,  y: 758 }, // 16. 木の汽車ぽっぽ
+    { type: 'lantern',   x: 288,  y: 792 }, // 17. 光るガラスランタン
+    { type: 'tinbucket', x: 382,  y: 804 }, // 18. 泡立つブリキバケツ
+    { type: 'milkcan',   x: 478,  y: 802 }, // 19. 牧場の牛乳缶
+    { type: 'claypotA',  x: 576,  y: 808 }, // 20. 素焼きの植木鉢
+    { type: 'claypotB',  x: 674,  y: 798 }, // 21. 青しま模様の植木鉢
+    { type: 'pinwheel',  x: 772,  y: 782 }, // 22. 回るカラフルかざぐるま
+    { type: 'miniCan',   x: 866,  y: 856 }, // 23. 黄色いブリキ水差し
+    { type: 'gnome',     x: 962,  y: 852 }  // 24. 赤とんがり帽子の庭の小人
+  ];
+
+  const toppleItems = toppleDefs.map((d, idx) => ({
+    id: idx + 1,
+    type: d.type,
+    x: d.x,
+    y: d.y,
+    fallen: false,
+    angle: 0,
+    angVel: 0,
+    targetAngle: 0,
+    chainTimer: -1,
+    chainDepth: 0,
+    chainDir: 1,
+    wobble: 0
+  }));
+
+  // =========================================================
+  // ゲーム進行と蓄積ステート
+  // =========================================================
+  const state = {
+    clock: 0,
+    dayProgress: 0.02,    // 0.0〜1.0 (1〜2分の見守りで朝→昼→夕→夜の全段階が気持ちよく進む)
+    dayCount: 1,
+    stage: 0,             // 0:朝の掃除, 1:昼の料理, 2:夕方の庭仕事, 3:夜の片づけ完成
+    stageBanner: 1.0,     // 段階が切り替わった時の絵バナー演出
+    watchStreak: 0,       // 触らず見守っている連続秒
+    watchAccum: 0,        // 累積見守り秒
+    skillLevel: 1,        // 1〜5 (見守るほど移動も作業もどんどん手際よくなる)
+    heartTimer: 0,
+    trustHearts: 5,       // 信頼のハート (最大12・上部ガーランドに隙間なく大きく並ぶ)
+    maxHearts: 12,
+    heartPulses: [],
+
+    // 絵日記データ (右上の小さな絵日記帳 + 触った時だけ場面に大きく開くポップアップ演出)
+    diaryMarks: [
+      { type: 'flower', anim: 1 } // 最初から1つ見本のはなまるが描かれていて白紙に見えない
+    ],
+    bigDiaryPopup: 0,     // >0 の間、場面内に大きな絵日記が開いて赤クレヨンで×が描かれる
+    activeXProgress: 0,
+
+    touchCooldown: 0,
+    isPointerDown: false,
+    pointerX: 0,
+    pointerY: 0,
+    lastEyeShock: 0,
+
+    // 溜まるもの(A): 場面に大きく残り続ける完成コレクション
+    floorSparkles: [],    // 掃除で磨かれた床の大きなキラキラ星
+    cookedDishes: [],     // テーブルとカウンターに大きく並ぶごちそう皿
+    nightCelebrated: false,
+
+    // 動的演出リスト
+    dustPuffs: [],        // 朝の大きなほこり玉
+    scenePopups: [],      // 場面の中に大きく浮かぶハート・割れたハート・×・はなまる
+    particles: [],
+    ripples: []
+  };
+
+  for (let i = 0; i < state.trustHearts; i++) {
+    state.heartPulses.push(1.0);
+  }
+
+  // 小さな人形の子 (1人・身長約152pxの大きな存在感！)
+  const doll = {
+    x: 380,
+    y: 645,
+    facing: 1,
+    mode: 'WORKING',      // 'WORKING' | 'SHOCKED' | 'REPAIRING' | 'SLEEPING'
+    shockTimer: 0,
+    workTimer: 0,
+    walkPhase: 0,
+    actionPhase: 0,
+    blinkTimer: 2.0,
+    isBlinking: false,
+    cookStep: 0,          // 0:まな板で野菜を切る -> 1:大きな鍋をかき混ぜる -> 2:ごちそう皿を並べる
+    targetDust: null,
+    targetPlant: null,
+    targetRepair: null,
+    heldTool: 'broom',
+    emoteBubble: 0
+  };
+
+  // 朝の大きなほこり玉を配置
+  function spawnMorningDust() {
+    const spots = [
+      { x: 325, y: 615, zone: 0 },
+      { x: 435, y: 665, zone: 0 },
+      { x: 145, y: 420, zone: 4 },
+      { x: 605, y: 445, zone: 1 },
+      { x: 595, y: 725, zone: 2 },
+      { x: 245, y: 865, zone: 5 },
+      { x: 505, y: 870, zone: 5 },
+      { x: 148, y: 645, zone: 7 }
+    ];
+    state.dustPuffs = [];
+    for (const s of spots) {
+      if (ZONES[s.zone].unlocked) {
+        state.dustPuffs.push({
+          x: s.x + (Math.random() - 0.5) * 20,
+          y: s.y + (Math.random() - 0.5) * 16,
+          zone: s.zone,
+          hp: 1.0,
+          phase: Math.random() * Math.PI * 2
+        });
+      }
+    }
+  }
+  spawnMorningDust();
+
+  // =========================================================
+  // エフェクト＆完成コレクション追加
+  // =========================================================
+  function addParticle(p) {
+    if (state.particles.length < 300) {
+      state.particles.push(p);
+    }
+  }
+
+  function addScenePopup(kind, x, y) {
+    state.scenePopups.push({
+      kind, // 'bigHeart' | 'brokenHeart' | 'bigX' | 'bigFlower'
+      x,
+      y,
+      life: 0,
+      maxLife: kind === 'bigHeart' ? 1.45 : 1.55
+    });
+  }
+
+  function spawnSparkBurst(x, y, color = '#ffd54f', count = 12) {
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 * i) / count + Math.random() * 0.35;
+      const sp = 50 + Math.random() * 90;
+      addParticle({
+        kind: 'star',
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 25,
+        size: 7 + Math.random() * 7,
+        color,
+        life: 0,
+        maxLife: 0.75 + Math.random() * 0.35
+      });
+    }
+  }
+
+  function completeZoneClean(x, y, zoneId) {
+    if (state.floorSparkles.length < 65) {
+      // 磨いた場所に大きなキラキラ光が3つまとまって残る
+      for (let i = 0; i < 3; i++) {
+        state.floorSparkles.push({
+          x: x + (i - 1) * 34 + (Math.random() - 0.5) * 12,
+          y: y + (Math.random() - 0.5) * 22,
+          phase: Math.random() * Math.PI * 2,
+          size: 12 + Math.random() * 6
+        });
+      }
+    }
+    if (zoneId !== undefined && ZONES[zoneId]) {
+      if (!ZONES[zoneId].completed) {
+        ZONES[zoneId].completed = true;
+        ZONES[zoneId].flash = 1.0;
+        // 区画完成で段階も少し前に進む
+        state.dayProgress = Math.min(0.98, state.dayProgress + 0.018);
+      }
+      ZONES[zoneId].sheen = 1.0;
+    }
+  }
+
+  function addCookedDish() {
+    const dishTypes = ['omelette', 'stew', 'pancake', 'tart', 'salad', 'bread', 'cake', 'gratin'];
+    // ダイニングテーブルの上に大きく8皿＋キッチンカウンターにも並ぶ
+    const tableSlots = [
+      { x: 586, y: 632 }, { x: 635, y: 628 }, { x: 684, y: 632 },
+      { x: 586, y: 668 }, { x: 635, y: 672 }, { x: 684, y: 668 },
+      { x: 610, y: 650 }, { x: 660, y: 650 },
+      { x: 478, y: 536 }, { x: 726, y: 368 }
+    ];
+    const idx = state.cookedDishes.length;
+    const slot = tableSlots[idx % tableSlots.length];
+    const dish = {
+      kind: dishTypes[idx % dishTypes.length],
+      x: slot.x,
+      y: slot.y,
+      pop: 1.0
+    };
+    if (state.cookedDishes.length < tableSlots.length) {
+      state.cookedDishes.push(dish);
+    } else {
+      state.cookedDishes[idx % tableSlots.length] = dish;
+    }
+    if (!ZONES[1].completed || !ZONES[2].completed) {
+      state.dayProgress = Math.min(0.98, state.dayProgress + 0.02);
+    }
+    ZONES[1].completed = true;
+    ZONES[2].completed = true;
+    ZONES[2].sheen = 1.0;
+    spawnSparkBurst(dish.x, dish.y - 10, '#ffab40', 12);
+    sfxWorkPop();
+  }
+
+  // 見守り蓄積による新しい道具・新しい区画の解放 (1〜2分の間に次々開くテンポ)
+  let nextToolUnlockTime = 4.5;
+  let nextZoneUnlockTime = 6.5;
+
+  function checkWatchUnlocks() {
+    if (state.watchAccum >= nextToolUnlockTime) {
+      const lockedTool = TOOLS.find(t => !t.unlocked);
+      if (lockedTool) {
+        lockedTool.unlocked = true;
+        lockedTool.pop = 1.0;
+        nextToolUnlockTime += 5.0;
+        sfxStageChime();
+        spawnSparkBurst(380, 268, '#ffe082', 14);
+      }
+    }
+    if (state.watchAccum >= nextZoneUnlockTime) {
+      const lockedZone = ZONES.find(z => !z.unlocked);
+      if (lockedZone) {
+        lockedZone.unlocked = true;
+        lockedZone.flash = 1.0;
+        nextZoneUnlockTime += 7.5;
+        sfxStageChime();
+        spawnSparkBurst(lockedZone.x + lockedZone.w / 2, lockedZone.y + lockedZone.h / 2, '#fff176', 20);
+        if (state.stage === 0 && lockedZone.area === 'room') {
+          state.dustPuffs.push({
+            x: lockedZone.x + lockedZone.w * 0.5,
+            y: lockedZone.y + lockedZone.h * 0.55,
+            zone: lockedZone.id,
+            hp: 1.0,
+            phase: Math.random() * 6
+          });
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // タップ＆ドラッグ（＝邪魔をしてしまう操作）とドミノ連鎖
+  // =========================================================
+  function toppleSingleItem(item, dir, depth) {
+    if (item.fallen) return;
+    item.fallen = true;
+    item.chainTimer = -1;
+    item.chainDepth = depth;
+    item.targetAngle = (dir >= 0 ? 1 : -1) * (Math.PI * 0.46);
+    item.angVel = (dir >= 0 ? 1 : -1) * 8.2;
+    sfxTopple(depth);
+    spawnSparkBurst(item.x, item.y - 20, '#ff8a65', 6);
+
+    // 隣の大きな物へドミノ連鎖 (距離118px以内へパタパタ倒れる)
+    if (depth < 10) {
+      for (const other of toppleItems) {
+        if (!other.fallen && other.chainTimer < 0) {
+          const dx = other.x - item.x;
+          const dy = other.y - item.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 118) {
+            other.chainTimer = 0.08 + Math.random() * 0.03;
+            other.chainDepth = depth + 1;
+            other.chainDir = dx >= 0 ? 1 : -1;
+          }
+        }
+      }
+    }
+  }
+
+  function triggerDisturbance(px, py, isInitialTap) {
+    ensureAudio();
+
+    state.ripples.push({ x: px, y: py, r: 10, alpha: 1.0 });
+    state.lastEyeShock = 1.8;
+
+    let hitAny = false;
+    for (const item of toppleItems) {
+      if (!item.fallen) {
+        const d = Math.hypot(item.x - px, item.y - py);
+        if (d < 85) {
+          toppleSingleItem(item, item.x >= px ? 1 : -1, 0);
+          hitAny = true;
+        }
+      }
+    }
+
+    // 空白を触っても一番近い物が振動で倒れてドミノ連鎖が始まる
+    if (!hitAny && isInitialTap) {
+      let nearest = null;
+      let bestD = Infinity;
+      for (const item of toppleItems) {
+        if (!item.fallen) {
+          const d = Math.hypot(item.x - px, item.y - py);
+          if (d < bestD) {
+            bestD = d;
+            nearest = item;
+          }
+        }
+      }
+      if (nearest) {
+        toppleSingleItem(nearest, nearest.x >= px ? 1 : -1, 0);
+      }
+    }
+
+    // 子がこちらを向いて大きく困り、場面と日記に大きな×印が書かれ、信頼ハートが下がる
+    if (isInitialTap || state.touchCooldown <= 0) {
+      state.touchCooldown = 1.4;
+      state.watchStreak = 0;
+      state.skillLevel = 1;
+
+      doll.mode = 'SHOCKED';
+      doll.shockTimer = 1.65;
+      doll.emoteBubble = 2.0;
+      doll.targetDust = null;
+      doll.targetPlant = null;
+      doll.targetRepair = null;
+
+      // 絵日記に×印を追加し、場面右上にも大きな日記が開いて赤クレヨンが×を描く！
+      state.diaryMarks.push({ type: 'x', anim: 0 });
+      state.bigDiaryPopup = 2.1;
+      state.activeXProgress = 0;
+
+      // 触った場所にも大きな×ポップアップを出す
+      addScenePopup('bigX', Math.min(1050, Math.max(120, px)), Math.min(820, Math.max(180, py - 30)));
+
+      // 信頼ハートが減少＆場面の子の頭上で大きくハートが割れる
+      if (state.trustHearts > 0) {
+        state.trustHearts--;
+        state.heartPulses.pop();
+        addScenePopup('brokenHeart', doll.x, doll.y - 165);
+      }
+
+      sfxShock();
+      sfxCrayonX();
+    }
+  }
+
+  function toLogicalCoords(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: ((clientX - rect.left) / rect.width) * W,
+      y: ((clientY - rect.top) / rect.height) * H
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const p = toLogicalCoords(e.clientX, e.clientY);
+    state.isPointerDown = true;
+    state.pointerX = p.x;
+    state.pointerY = p.y;
+    triggerDisturbance(p.x, p.y, true);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!state.isPointerDown) return;
+    e.preventDefault();
+    const p = toLogicalCoords(e.clientX, e.clientY);
+    const moveDist = Math.hypot(p.x - state.pointerX, p.y - state.pointerY);
+    state.pointerX = p.x;
+    state.pointerY = p.y;
+    if (moveDist > 10) {
+      triggerDisturbance(p.x, p.y, false);
+    }
+  }, { passive: false });
+
+  function endPointer() {
+    state.isPointerDown = false;
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  window.addEventListener('pointerup', endPointer);
+  window.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  // =========================================================
+  // 小さな人形の子の自律行動AI (大きく読める動作で働く)
+  // =========================================================
+  function moveDollTowards(tx, ty, speed, dt) {
+    const dx = tx - doll.x;
+    const dy = ty - doll.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 8) {
+      doll.x = tx;
+      doll.y = ty;
+      return true;
+    }
+    if (Math.abs(dx) > 2) {
+      doll.facing = dx >= 0 ? 1 : -1;
+    }
+    const step = Math.min(dist, speed * dt);
+    doll.x += (dx / dist) * step;
+    doll.y += (dy / dist) * step;
+    doll.walkPhase += dt * (8.5 + state.skillLevel * 1.6);
+    return false;
+  }
+
+  function updateDoll(dt) {
+    doll.blinkTimer -= dt;
+    if (doll.blinkTimer <= 0) {
+      doll.isBlinking = !doll.isBlinking;
+      doll.blinkTimer = doll.isBlinking ? 0.13 : (2.2 + Math.random() * 2.4);
+    }
+    if (doll.emoteBubble > 0) {
+      doll.emoteBubble = Math.max(0, doll.emoteBubble - dt);
+    }
+
+    const speedMult = 1 + (state.skillLevel - 1) * 0.26;
+    const walkSpeed = 175 * speedMult;
+
+    // 1. 触られてこちらを見て困っている状態
+    if (doll.mode === 'SHOCKED') {
+      doll.actionPhase += dt * 11;
+      if (!state.isPointerDown) {
+        doll.shockTimer -= dt;
+      }
+      if (doll.shockTimer <= 0 && !state.isPointerDown) {
+        const anyFallen = toppleItems.some(it => it.fallen || it.chainTimer >= 0);
+        doll.mode = anyFallen ? 'REPAIRING' : (state.stage === 3 ? 'SLEEPING' : 'WORKING');
+      }
+      return;
+    }
+
+    // 2. 倒された大きな物を自分で起こして片づける状態
+    if (doll.mode === 'REPAIRING') {
+      doll.heldTool = 'none';
+      if (!doll.targetRepair || !doll.targetRepair.fallen) {
+        let best = null;
+        let bestD = Infinity;
+        for (const it of toppleItems) {
+          if (it.fallen) {
+            const d = Math.hypot(it.x - doll.x, it.y - doll.y);
+            if (d < bestD) {
+              bestD = d;
+              best = it;
+            }
+          }
+        }
+        doll.targetRepair = best;
+        doll.workTimer = 0.34;
+      }
+
+      if (!doll.targetRepair) {
+        if (toppleItems.some(it => it.chainTimer >= 0)) return;
+        doll.mode = state.stage === 3 ? 'SLEEPING' : 'WORKING';
+        return;
+      }
+
+      const arrived = moveDollTowards(doll.targetRepair.x, doll.targetRepair.y + 22, 220, dt);
+      if (arrived) {
+        doll.actionPhase += dt * 15;
+        doll.workTimer -= dt;
+        if (doll.workTimer <= 0) {
+          doll.targetRepair.fallen = false;
+          doll.targetRepair.targetAngle = 0;
+          doll.targetRepair.angle = 0;
+          doll.targetRepair.angVel = 0;
+          doll.targetRepair.wobble = 1.0;
+          spawnSparkBurst(doll.targetRepair.x, doll.targetRepair.y - 24, '#aed581', 7);
+          sfxWorkPop();
+          doll.targetRepair = null;
+        }
+      }
+      return;
+    }
+
+    if (toppleItems.some(it => it.fallen)) {
+      doll.mode = 'REPAIRING';
+      return;
+    }
+
+    // 3. 夜の片づけ完成・ふかふかベッドで笑って眠る段階 (Stage 3)
+    if (state.stage === 3) {
+      doll.mode = 'SLEEPING';
+      doll.heldTool = 'none';
+      if (!ZONES[7].unlocked) {
+        ZONES[7].unlocked = true;
+        ZONES[7].flash = 1.0;
+      }
+      const bedX = 148;
+      const bedY = 712;
+      const arrived = moveDollTowards(bedX, bedY, walkSpeed, dt);
+      if (arrived) {
+        doll.actionPhase += dt * 2.2;
+        if (Math.random() < dt * 1.6) {
+          addParticle({
+            kind: 'dreamHeart',
+            x: doll.x + 22,
+            y: doll.y - 108,
+            vx: 14,
+            vy: -28,
+            life: 0,
+            maxLife: 1.9
+          });
+        }
+      }
+      return;
+    }
+
+    // 4. 見守られている間の大きな仕事アクション (Stage 0, 1, 2)
+    doll.mode = 'WORKING';
+
+    if (state.stage === 0) {
+      // (1) 朝の掃除：大きなほうきを左右に大きく振って床をはく
+      doll.heldTool = 'broom';
+      if (!doll.targetDust || doll.targetDust.hp <= 0) {
+        if (state.dustPuffs.length === 0) {
+          const openRooms = ZONES.filter(z => z.unlocked && z.area === 'room');
+          const uncleaned = openRooms.filter(z => !z.completed);
+          const pool = uncleaned.length > 0 ? uncleaned : openRooms;
+          const z = pool[Math.floor(Math.random() * pool.length)];
+          state.dustPuffs.push({
+            x: z.x + 55 + Math.random() * Math.max(40, z.w - 110),
+            y: z.y + 65 + Math.random() * Math.max(40, z.h - 115),
+            zone: z.id,
+            hp: 0.85,
+            phase: Math.random() * 6
+          });
+        }
+        doll.targetDust = state.dustPuffs[0];
+      }
+
+      const d = doll.targetDust;
+      const arrived = moveDollTowards(d.x - 42, d.y + 14, walkSpeed, dt);
+      if (arrived) {
+        doll.facing = 1;
+        doll.actionPhase += dt * 11 * speedMult;
+        d.hp -= dt * 0.78 * speedMult;
+        if (Math.random() < dt * 14) {
+          addParticle({
+            kind: 'dust',
+            x: d.x + (Math.random() - 0.5) * 34,
+            y: d.y + (Math.random() - 0.5) * 14,
+            vx: 15 + Math.random() * 45,
+            vy: -22 - Math.random() * 26,
+            size: 8 + Math.random() * 7,
+            life: 0,
+            maxLife: 0.5
+          });
+        }
+        if (d.hp <= 0) {
+          completeZoneClean(d.x, d.y, d.zone);
+          spawnSparkBurst(d.x, d.y, '#fff59d', 12);
+          sfxWorkPop();
+          const idx = state.dustPuffs.indexOf(d);
+          if (idx >= 0) state.dustPuffs.splice(idx, 1);
+          doll.targetDust = null;
+        }
+      }
+    } else if (state.stage === 1) {
+      // (2) 昼の料理：まな板で野菜をトントン切る → 大きなお鍋をおたまでぐるぐるかき混ぜる → ごちそう皿を運ぶ
+      if (doll.cookStep === 0) {
+        doll.heldTool = 'knife';
+        const arrived = moveDollTowards(558, 442, walkSpeed, dt);
+        if (arrived) {
+          doll.facing = 1;
+          doll.actionPhase += dt * 16 * speedMult;
+          doll.workTimer += dt * speedMult;
+          if (Math.random() < dt * 13) {
+            const vegColors = ['#ff7043', '#66bb6a', '#ffca28', '#ef5350'];
+            addParticle({
+              kind: 'star',
+              x: 562 + (Math.random() - 0.5) * 26,
+              y: 344,
+              vx: (Math.random() - 0.5) * 60,
+              vy: -45 - Math.random() * 30,
+              size: 6,
+              color: vegColors[Math.floor(Math.random() * vegColors.length)],
+              life: 0,
+              maxLife: 0.5
+            });
+          }
+          if (doll.workTimer >= 1.35) {
+            doll.workTimer = 0;
+            doll.cookStep = 1;
+          }
+        }
+      } else if (doll.cookStep === 1) {
+        // お鍋をおたまでぐるぐる大きくかき混ぜる
+        doll.heldTool = 'ladle';
+        const arrived = moveDollTowards(636, 442, walkSpeed, dt);
+        if (arrived) {
+          doll.facing = -1;
+          doll.actionPhase += dt * 10 * speedMult;
+          doll.workTimer += dt * speedMult;
+          if (Math.random() < dt * 12) {
+            addParticle({
+              kind: 'steam',
+              x: 636 + (Math.random() - 0.5) * 24,
+              y: 318,
+              vx: (Math.random() - 0.5) * 18,
+              vy: -42 - Math.random() * 22,
+              size: 11 + Math.random() * 9,
+              life: 0,
+              maxLife: 1.15
+            });
+          }
+          if (doll.workTimer >= 1.55) {
+            doll.workTimer = 0;
+            doll.cookStep = 2;
+          }
+        }
+      } else {
+        // 両手で大きなごちそう皿をダイニングテーブルに運ぶ
+        doll.heldTool = 'plate';
+        const arrived = moveDollTowards(615, 608, walkSpeed, dt);
+        if (arrived) {
+          addCookedDish();
+          doll.cookStep = 0;
+          doll.workTimer = 0;
+        }
+      }
+    } else if (state.stage === 2) {
+      // (3) 夕方の庭仕事：種をまき、大きな赤いじょうろからシャワーの水をたっぷりかけて大輪の花を咲かせる
+      if (!doll.targetPlant || !ZONES[doll.targetPlant.zone].unlocked) {
+        const gardenPlants = plants.filter(p => !p.indoor && ZONES[p.zone].unlocked);
+        const unbloomed = gardenPlants.filter(p => p.bloom < 0.98);
+        const pool = unbloomed.length > 0 ? unbloomed : gardenPlants;
+        doll.targetPlant = pool[Math.floor(Math.random() * pool.length)];
+        doll.workTimer = 0;
+      }
+
+      const p = doll.targetPlant;
+      const arrived = moveDollTowards(p.x - 62, p.y + 18, walkSpeed, dt);
+      if (arrived) {
+        doll.facing = 1;
+        doll.actionPhase += dt * 10 * speedMult;
+        doll.workTimer += dt * speedMult;
+        doll.heldTool = (doll.workTimer < 0.42 && TOOLS[6].unlocked) ? 'trowel' : 'watering';
+
+        // 大きなじょうろの先端から弧を描いて降り注ぐ水シャワー
+        if (doll.heldTool === 'watering' && Math.random() < dt * 32) {
+          addParticle({
+            kind: 'water',
+            x: doll.x + 66,
+            y: doll.y - 44 + Math.sin(doll.actionPhase) * 5,
+            vx: 26 + Math.random() * 36,
+            vy: -12 + Math.random() * 24,
+            life: 0,
+            maxLife: 0.48
+          });
+        }
+
+        const prevBloom = p.bloom;
+        p.bloom = Math.min(1.0, p.bloom + dt * 0.65 * speedMult);
+        if (prevBloom < 1.0 && p.bloom >= 1.0) {
+          // 同じ花壇の花が咲いたら区画完成！
+          if (!ZONES[p.zone].completed) {
+            ZONES[p.zone].completed = true;
+            ZONES[p.zone].flash = 1.0;
+            ZONES[p.zone].sheen = 1.0;
+            state.dayProgress = Math.min(0.98, state.dayProgress + 0.018);
+          }
+          spawnSparkBurst(p.x, p.y - 34, p.color, 14);
+          sfxWorkPop();
+        }
+        if (doll.workTimer >= 1.35) {
+          doll.targetPlant = null;
+          doll.workTimer = 0;
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // メイン更新ループ (放置でも世界・煙・花・時計が常に動き続ける)
+  // =========================================================
+  function update(dt) {
+    state.clock += dt;
+    if (state.touchCooldown > 0) state.touchCooldown -= dt;
+    if (state.lastEyeShock > 0) state.lastEyeShock -= dt;
+    if (state.stageBanner > 0) state.stageBanner = Math.max(0, state.stageBanner - dt * 0.65);
+
+    // 触った時の大きな絵日記ポップアップ演出
+    if (state.bigDiaryPopup > 0) {
+      state.bigDiaryPopup = Math.max(0, state.bigDiaryPopup - dt);
+      state.activeXProgress = Math.min(1, state.activeXProgress + dt * 2.4);
+    }
+
+    for (const m of state.diaryMarks) {
+      if (m.anim < 1) m.anim = Math.min(1, m.anim + dt * 2.5);
+    }
+
+    for (const t of TOOLS) {
+      if (t.pop > 0) t.pop = Math.max(0, t.pop - dt * 1.6);
+    }
+    for (const z of ZONES) {
+      if (z.flash > 0) z.flash = Math.max(0, z.flash - dt * 0.85);
+    }
+    for (const dish of state.cookedDishes) {
+      if (dish.pop > 0) dish.pop = Math.max(0, dish.pop - dt * 2.0);
+    }
+
+    // ドミノ連鎖アニメーション更新
+    for (const item of toppleItems) {
+      if (item.wobble > 0) item.wobble = Math.max(0, item.wobble - dt * 3);
+      if (!item.fallen && item.chainTimer >= 0) {
+        item.chainTimer -= dt;
+        if (item.chainTimer <= 0) {
+          toppleSingleItem(item, item.chainDir, item.chainDepth);
+        }
+      }
+      if (item.fallen) {
+        const diff = item.targetAngle - item.angle;
+        item.angVel += diff * 85 * dt;
+        item.angVel *= Math.pow(0.08, dt);
+        item.angle += item.angVel * dt;
+      }
+    }
+
+    // 見守り進行 (触らず見守っていると60秒前後＋区画完成ボーナスで朝→昼→夕→夜がテンポよく進む)
+    const isPeaceful = !state.isPointerDown && doll.mode !== 'SHOCKED' && doll.mode !== 'REPAIRING';
+    if (isPeaceful) {
+      state.watchStreak += dt;
+      state.watchAccum += dt;
+
+      const newLv = Math.min(5, 1 + Math.floor(state.watchStreak / 6.5));
+      if (newLv > state.skillLevel) {
+        state.skillLevel = newLv;
+        spawnSparkBurst(doll.x, doll.y - 80, '#80deea', 10);
+      }
+
+      // 見守りで増える信頼のハート (場面の子の頭上にも特大ハートがふわっと浮かぶ！)
+      state.heartTimer += dt;
+      if (state.heartTimer >= 4.2) {
+        state.heartTimer = 0;
+        if (state.trustHearts < state.maxHearts) {
+          state.trustHearts++;
+          state.heartPulses.push(1.6);
+          addScenePopup('bigHeart', doll.x, doll.y - 155);
+          sfxHeartUp();
+        }
+      }
+
+      checkWatchUnlocks();
+
+      const prevStage = state.stage;
+      state.dayProgress += dt / 60.0;
+
+      if (state.dayProgress >= 1.0) {
+        state.dayProgress -= 1.0;
+        state.dayCount++;
+        state.nightCelebrated = false;
+        spawnMorningDust();
+      }
+
+      state.stage = Math.min(3, Math.floor(state.dayProgress * 4));
+
+      if (state.stage !== prevStage) {
+        state.stageBanner = 1.0;
+        doll.targetDust = null;
+        doll.targetPlant = null;
+        doll.workTimer = 0;
+        doll.cookStep = 0;
+        sfxStageChime();
+
+        if (state.stage === 3 && !state.nightCelebrated) {
+          state.nightCelebrated = true;
+          state.diaryMarks.push({ type: 'flower', anim: 0 });
+          addScenePopup('bigFlower', 420, 420);
+          if (state.trustHearts < state.maxHearts) {
+            state.trustHearts++;
+            state.heartPulses.push(1.6);
+          }
+          ZONES[7].completed = true;
+          ZONES[7].sheen = 1.0;
+          spawnSparkBurst(420, 460, '#ffe082', 26);
+        }
+      }
+    } else {
+      state.dayProgress = Math.min(0.999, state.dayProgress + dt * 0.0015);
+    }
+
+    for (let i = 0; i < state.heartPulses.length; i++) {
+      if (state.heartPulses[i] > 1) {
+        state.heartPulses[i] = Math.max(1, state.heartPulses[i] - dt * 2.2);
+      }
+    }
+
+    // 常時立ち上る暖炉の煙とキッチン鍋の湯気 (放置でも常に世界が呼吸している)
+    if (Math.random() < dt * 5.0) {
+      addParticle({
+        kind: 'smoke',
+        x: 205 + (Math.random() - 0.5) * 12,
+        y: 102,
+        vx: 14 + Math.random() * 14,
+        vy: -26 - Math.random() * 16,
+        size: 11 + Math.random() * 9,
+        life: 0,
+        maxLife: 2.3
+      });
+    }
+    if (Math.random() < dt * (state.stage === 1 ? 7.5 : 2.8)) {
+      addParticle({
+        kind: 'steam',
+        x: 636 + (Math.random() - 0.5) * 14,
+        y: 318,
+        vx: (Math.random() - 0.5) * 10,
+        vy: -26 - Math.random() * 14,
+        size: 8 + Math.random() * 7,
+        life: 0,
+        maxLife: 1.4
+      });
+    }
+
+    updateDoll(dt);
+
+    // 場面内の大きなポップアップ更新
+    for (let i = state.scenePopups.length - 1; i >= 0; i--) {
+      const sp = state.scenePopups[i];
+      sp.life += dt;
+      sp.y -= dt * 36;
+      if (sp.life >= sp.maxLife) {
+        state.scenePopups.splice(i, 1);
+      }
+    }
+
+    // パーティクル更新
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) {
+        state.particles.splice(i, 1);
+        continue;
+      }
+      p.x += (p.vx || 0) * dt;
+      p.y += (p.vy || 0) * dt;
+      if (p.kind === 'water') {
+        p.vy += 240 * dt;
+      }
+    }
+
+    for (let i = state.ripples.length - 1; i >= 0; i--) {
+      const r = state.ripples[i];
+      r.r += dt * 195;
+      r.alpha -= dt * 1.6;
+      if (r.alpha <= 0) state.ripples.splice(i, 1);
+    }
+  }
+
+  // =========================================================
+  // 共通描画ヘルパー
+  // =========================================================
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function lerpColor(c1, c2, t) {
+    const r = Math.round(c1[0] + (c2[0] - c1[0]) * t);
+    const g = Math.round(c1[1] + (c2[1] - c1[1]) * t);
+    const b = Math.round(c1[2] + (c2[2] - c1[2]) * t);
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function drawHeartShape(cx, cy, size, fill, stroke = null) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.beginPath();
+    const s = size;
+    ctx.moveTo(0, s * 0.38);
+    ctx.bezierCurveTo(-s, -s * 0.35, -s * 0.55, -s * 0.98, 0, -s * 0.42);
+    ctx.bezierCurveTo(s * 0.55, -s * 0.98, s, -s * 0.35, 0, s * 0.38);
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = Math.max(2, s * 0.1);
+      ctx.stroke();
+    }
+    ctx.fillStyle = 'rgba(255,255,255,0.48)';
+    ctx.beginPath();
+    ctx.arc(-s * 0.28, -s * 0.36, s * 0.14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBrokenHeartShape(cx, cy, size, sep = 6) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const s = size;
+    // 左半分
+    ctx.save();
+    ctx.translate(-sep, 0);
+    ctx.rotate(-0.18);
+    ctx.beginPath();
+    ctx.moveTo(0, s * 0.38);
+    ctx.bezierCurveTo(-s, -s * 0.35, -s * 0.55, -s * 0.98, 0, -s * 0.42);
+    ctx.lineTo(-s * 0.12, -s * 0.1);
+    ctx.lineTo(s * 0.08, s * 0.1);
+    ctx.closePath();
+    ctx.fillStyle = '#e57373';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.restore();
+    // 右半分
+    ctx.save();
+    ctx.translate(sep, 0);
+    ctx.rotate(0.18);
+    ctx.beginPath();
+    ctx.moveTo(0, s * 0.38);
+    ctx.lineTo(s * 0.08, s * 0.1);
+    ctx.lineTo(-s * 0.12, -s * 0.1);
+    ctx.lineTo(0, -s * 0.42);
+    ctx.bezierCurveTo(s * 0.55, -s * 0.98, s, -s * 0.35, 0, s * 0.38);
+    ctx.closePath();
+    ctx.fillStyle = '#e57373';
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function drawFlowerStamp(cx, cy, r) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.strokeStyle = '#ff5252';
+    ctx.fillStyle = 'rgba(255, 235, 238, 0.7)';
+    ctx.lineWidth = Math.max(2.5, r * 0.15);
+    ctx.beginPath();
+    for (let i = 0; i < 5; i++) {
+      const a1 = (i * Math.PI * 2) / 5 - Math.PI / 2;
+      const a2 = ((i + 1) * Math.PI * 2) / 5 - Math.PI / 2;
+      const am = (a1 + a2) / 2;
+      if (i === 0) ctx.moveTo(Math.cos(a1) * r * 0.62, Math.sin(a1) * r * 0.62);
+      ctx.quadraticCurveTo(
+        Math.cos(am) * r * 1.25,
+        Math.sin(am) * r * 1.25,
+        Math.cos(a2) * r * 0.62,
+        Math.sin(a2) * r * 0.62
+      );
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.42, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawStar(cx, cy, outerR, innerR, points, fill) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = (i * Math.PI) / points - Math.PI / 2;
+      if (i === 0) ctx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    ctx.closePath();
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 13種の大きな道具イラスト描画
+  // =========================================================
+  function drawToolIcon(kind, cx, cy, sc = 1) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(sc, sc);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    switch (kind) {
+      case 'broom': // 1. 大きなほうき
+        ctx.strokeStyle = '#6d4c41';
+        ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(0, -34); ctx.lineTo(0, 10); ctx.stroke();
+        ctx.fillStyle = '#ffd54f';
+        ctx.strokeStyle = '#f57f17';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-13, 10); ctx.lineTo(13, 10); ctx.lineTo(22, 34); ctx.lineTo(-22, 34);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        // 穂先のすじ
+        ctx.beginPath();
+        ctx.moveTo(-9, 18); ctx.lineTo(-13, 33);
+        ctx.moveTo(0, 18);  ctx.lineTo(0, 33);
+        ctx.moveTo(9, 18);  ctx.lineTo(13, 33);
+        ctx.stroke();
+        ctx.fillStyle = '#e53935';
+        roundRect(-14, 8, 28, 6, 3); ctx.fill();
+        break;
+
+      case 'dustpan': // 2. ちりとり
+        ctx.fillStyle = '#29b6f6';
+        roundRect(-16, -4, 32, 24, 5); ctx.fill();
+        ctx.fillStyle = '#81d4fa';
+        ctx.fillRect(-13, 8, 26, 10);
+        ctx.strokeStyle = '#0277bd'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(0, -4); ctx.lineTo(0, -22); ctx.stroke();
+        break;
+
+      case 'duster': // 3. ふわふわはたき
+        ctx.strokeStyle = '#795548'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.moveTo(0, 26); ctx.lineTo(0, 4); ctx.stroke();
+        ctx.fillStyle = '#f48fb1';
+        for (let a = -0.7; a <= 0.7; a += 0.35) {
+          ctx.beginPath();
+          ctx.ellipse(Math.sin(a) * 12, -10, 9, 17, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+
+      case 'mop': // 4. モップ
+        ctx.strokeStyle = '#607d8b'; ctx.lineWidth = 5.5;
+        ctx.beginPath(); ctx.moveTo(0, -30); ctx.lineTo(0, 10); ctx.stroke();
+        ctx.fillStyle = '#b2ebf2';
+        roundRect(-20, 10, 40, 16, 7); ctx.fill();
+        break;
+
+      case 'bucketTool': // 5. 水色バケツ
+        ctx.fillStyle = '#42a5f5';
+        ctx.beginPath();
+        ctx.moveTo(-17, -10); ctx.lineTo(17, -10); ctx.lineTo(13, 20); ctx.lineTo(-13, 20);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#eceff1'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.arc(0, -10, 15, Math.PI, 0); ctx.stroke();
+        break;
+
+      case 'board': // 6. 木のまな板
+        ctx.fillStyle = '#ffb74d';
+        roundRect(-19, -13, 38, 28, 6); ctx.fill();
+        ctx.fillStyle = '#fff8e1';
+        ctx.beginPath(); ctx.arc(-11, -5, 3.5, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'knife': // 7. 大きな料理包丁
+        ctx.fillStyle = '#eceff1';
+        ctx.strokeStyle = '#90a4ae';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(-5, -26);
+        ctx.quadraticCurveTo(13, -22, 12, 6);
+        ctx.lineTo(-5, 6);
+        ctx.closePath();
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#5d4037';
+        roundRect(-6, 6, 10, 18, 4); ctx.fill();
+        break;
+
+      case 'pot': // 8. 両手鍋
+        ctx.fillStyle = '#ff7043';
+        roundRect(-18, -8, 36, 24, 6); ctx.fill();
+        ctx.strokeStyle = '#d84315'; ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(-18, 0); ctx.lineTo(-24, 0);
+        ctx.moveTo(18, 0);  ctx.lineTo(24, 0);
+        ctx.stroke();
+        ctx.fillStyle = '#e64a19';
+        roundRect(-20, -13, 40, 6, 3); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, -16, 4.5, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'pan': // 9. 目玉焼きフライパン
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath(); ctx.arc(-4, -2, 16, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#37474f'; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(8, 8); ctx.lineTo(23, 20); ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(-4, -2, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffb300';
+        ctx.beginPath(); ctx.arc(-4, -2, 4.5, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'ladle': // 10. 大きなおたま
+        ctx.strokeStyle = '#78909c'; ctx.lineWidth = 5.5;
+        ctx.beginPath(); ctx.moveTo(8, -26); ctx.lineTo(-4, 12); ctx.stroke();
+        ctx.fillStyle = '#b0bec5';
+        ctx.beginPath(); ctx.arc(-6, 14, 13, 0, Math.PI); ctx.fill();
+        ctx.fillStyle = '#ffa726';
+        ctx.beginPath(); ctx.ellipse(-6, 14, 11, 4, 0, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'watering': // 11. 大きな赤いじょうろ (ハス口つき)
+        ctx.fillStyle = '#e53935';
+        roundRect(-16, -6, 30, 24, 7); ctx.fill();
+        ctx.strokeStyle = '#c62828'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.arc(-1, -7, 13, Math.PI, 0); ctx.stroke();
+        // 注ぎ口とシャワーハス口
+        ctx.strokeStyle = '#e53935'; ctx.lineWidth = 6;
+        ctx.beginPath(); ctx.moveTo(13, 6); ctx.lineTo(28, -9); ctx.stroke();
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath(); ctx.ellipse(30, -11, 5, 8, -0.7, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'trowel': // 12. 園芸スコップ
+        ctx.fillStyle = '#90a4ae';
+        ctx.beginPath();
+        ctx.moveTo(0, -24); ctx.lineTo(12, -3); ctx.lineTo(-12, -3);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#43a047';
+        roundRect(-5, -3, 10, 22, 4); ctx.fill();
+        break;
+
+      case 'seeds': // 13. お花の種袋
+        ctx.fillStyle = '#fff176';
+        ctx.strokeStyle = '#fbc02d'; ctx.lineWidth = 2;
+        roundRect(-15, -18, 30, 36, 5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ec407a';
+        ctx.beginPath(); ctx.arc(0, 2, 8, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(0, 2, 3.5, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'plate': // 運んでいる大きなごちそう皿
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#90a4ae'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.ellipse(0, 5, 22, 12, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#ffb74d';
+        ctx.beginPath(); ctx.ellipse(0, 2, 15, 8, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath(); ctx.arc(0, -2, 5, 0, Math.PI * 2); ctx.fill();
+        break;
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 広い部屋と庭の背景・完成した区画の輝き描画
+  // =========================================================
+  function getSkyPalette() {
+    const p = state.dayProgress;
+    const cMorning = [145, 218, 255];
+    const cNoon    = [98,  195, 255];
+    const cEvening = [255, 148, 102];
+    const cNight   = [28,  38,  84];
+    if (p < 0.25) return lerpColor(cMorning, cNoon, p / 0.25);
+    if (p < 0.50) return lerpColor(cNoon, cEvening, Math.max(0, (p - 0.34) / 0.16));
+    if (p < 0.75) return lerpColor(cEvening, cNight, (p - 0.50) / 0.25);
+    if (p < 0.93) return `rgb(${cNight[0]},${cNight[1]},${cNight[2]})`;
+    return lerpColor(cNight, cMorning, (p - 0.93) / 0.07);
+  }
+
+  function drawSkyAndBackdrop() {
+    const skyColor = getSkyPalette();
+    ctx.save();
+    roundRect(14, 72, 1252, 874, 18);
+    ctx.clip();
+
+    // お庭側の広い空 (x: 780..1266)
+    ctx.fillStyle = skyColor;
+    ctx.fillRect(780, 72, 486, 250);
+
+    // 太陽・月・星
+    const p = state.dayProgress;
+    if (p < 0.74) {
+      const sunT = p / 0.74;
+      const sx = 835 + sunT * 360;
+      const sy = 200 - Math.sin(sunT * Math.PI) * 86;
+      ctx.fillStyle = p > 0.5 ? '#ff7043' : '#ffee58';
+      ctx.beginPath(); ctx.arc(sx, sy, 34, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = 'rgba(255,238,88,0.28)';
+      ctx.beginPath(); ctx.arc(sx, sy, 50 + Math.sin(state.clock * 3) * 4, 0, Math.PI * 2); ctx.fill();
+    } else {
+      for (let i = 0; i < 28; i++) {
+        const sx = 795 + ((i * 83) % 455);
+        const sy = 88 + ((i * 43) % 145);
+        const tw = 0.4 + 0.6 * Math.abs(Math.sin(state.clock * 2.5 + i));
+        ctx.fillStyle = `rgba(255,250,200,${tw})`;
+        ctx.beginPath(); ctx.arc(sx, sy, 2.8, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.fillStyle = '#fff59d';
+      ctx.beginPath(); ctx.arc(1140, 140, 28, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = skyColor;
+      ctx.beginPath(); ctx.arc(1152, 132, 24, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 流れる白い雲
+    const cloudAlpha = state.stage === 3 ? 0.16 : 0.8;
+    ctx.fillStyle = `rgba(255,255,255,${cloudAlpha})`;
+    for (let i = 0; i < 3; i++) {
+      const cx = 785 + ((state.clock * 18 + i * 175) % 500) - 35;
+      const cy = 128 + i * 32;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 20, 0, Math.PI * 2);
+      ctx.arc(cx + 20, cy - 7, 25, 0, Math.PI * 2);
+      ctx.arc(cx + 42, cy, 18, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // お庭の丘と広い芝生 (x: 780..1266)
+    ctx.fillStyle = state.stage === 3 ? '#3b6e4c' : '#8bc34a';
+    ctx.beginPath();
+    ctx.ellipse(930, 290, 220, 74, 0, 0, Math.PI * 2);
+    ctx.ellipse(1150, 295, 200, 80, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = state.stage === 3 ? '#477d56' : '#9ccc65';
+    ctx.fillRect(780, 280, 486, 666);
+
+    // 3つの大きな花壇 (完成した花壇には金色のレンガ縁取りがつく)
+    const beds = [
+      { x: 804,  y: 350, w: 208, h: 175, zone: 3 },
+      { x: 804,  y: 605, w: 208, h: 205, zone: 6 },
+      { x: 1036, y: 642, w: 202, h: 210, zone: 9 }
+    ];
+    for (const b of beds) {
+      const done = ZONES[b.zone].completed;
+      ctx.fillStyle = done ? '#ffb74d' : '#8d6e63';
+      roundRect(b.x - 8, b.y - 8, b.w + 16, b.h + 16, 26);
+      ctx.fill();
+      ctx.fillStyle = done ? '#5d4037' : '#6d4c41';
+      roundRect(b.x, b.y, b.w, b.h, 20);
+      ctx.fill();
+    }
+
+    // 広いおうちの壁と木の床 (x: 14..780)
+    ctx.fillStyle = '#fff3e0';
+    ctx.fillRect(14, 72, 766, 212);
+    ctx.fillStyle = '#e6c39c';
+    ctx.fillRect(14, 242, 766, 42);
+    ctx.strokeStyle = '#c89f74';
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(14, 242); ctx.lineTo(780, 242); ctx.stroke();
+
+    // 木のフローリング床
+    ctx.fillStyle = '#dfb589';
+    ctx.fillRect(14, 284, 766, 662);
+
+    // 溜まるもの(A-1): 掃除で完成した部屋区画は床全体がつやつやの明るい黄金色に輝き続ける！
+    for (const z of ZONES) {
+      if (z.area === 'room' && z.completed) {
+        ctx.fillStyle = 'rgba(255, 244, 180, 0.36)';
+        roundRect(z.x + 4, z.y + 4, z.w - 8, z.h - 8, 16);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 213, 79, 0.55)';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+      }
+    }
+
+    ctx.strokeStyle = 'rgba(139, 90, 43, 0.22)';
+    ctx.lineWidth = 2;
+    for (let y = 320; y < 946; y += 42) {
+      ctx.beginPath(); ctx.moveTo(14, y); ctx.lineTo(780, y); ctx.stroke();
+    }
+
+    // 部屋とお庭をつなぐウッドテラス縁側
+    ctx.fillStyle = '#bcaaa4';
+    roundRect(772, 284, 18, 662, 5);
+    ctx.fill();
+
+    // 壁の大きな道具ラック (解放された13種の道具が大きく並んで増えていく)
+    ctx.fillStyle = '#8d6e63';
+    roundRect(256, 250, 272, 14, 5);
+    ctx.fill();
+    for (let i = 0; i < TOOLS.length; i++) {
+      const t = TOOLS[i];
+      const tx = 270 + i * 20;
+      const ty = 268;
+      if (t.unlocked) {
+        drawToolIcon(t.kind, tx, ty, 0.52 + t.pop * 0.35);
+      } else {
+        ctx.fillStyle = 'rgba(93,64,55,0.28)';
+        ctx.beginPath(); ctx.arc(tx, ty - 6, 3.5, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // 壁・床の大きな飾り描画
+  function drawBackgroundDecorations() {
+    const skyColor = getSkyPalette();
+
+    // 1 & 2: 左右の大きな窓とカーテン
+    for (const wx of [330, 605]) {
+      ctx.fillStyle = skyColor;
+      roundRect(wx - 56, 122, 112, 108, 10);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 6;
+      roundRect(wx - 56, 122, 112, 108, 10);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(wx, 122); ctx.lineTo(wx, 230);
+      ctx.moveTo(wx - 56, 176); ctx.lineTo(wx + 56, 176);
+      ctx.stroke();
+      // ドレープカーテン
+      ctx.fillStyle = '#ff8a65';
+      ctx.beginPath();
+      ctx.moveTo(wx - 64, 116); ctx.lineTo(wx - 34, 116);
+      ctx.quadraticCurveTo(wx - 42, 176, wx - 62, 236);
+      ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(wx + 64, 116); ctx.lineTo(wx + 34, 116);
+      ctx.quadraticCurveTo(wx + 42, 176, wx + 62, 236);
+      ctx.closePath(); ctx.fill();
+    }
+
+    // 3: 大きな振り子壁時計 (常時カチコチ動く)
+    const cx = 468, cy = 166;
+    const swing = Math.sin(state.clock * 4) * 15;
+    ctx.strokeStyle = '#ffb300';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(cx, cy + 24); ctx.lineTo(cx + swing, cy + 62); ctx.stroke();
+    ctx.fillStyle = '#ffd54f';
+    ctx.beginPath(); ctx.arc(cx + swing, cy + 64, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#5d4037';
+    ctx.beginPath(); ctx.arc(cx, cy, 32, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fffde7';
+    ctx.beginPath(); ctx.arc(cx, cy, 25, 0, Math.PI * 2); ctx.fill();
+    const hourA = state.dayProgress * Math.PI * 4 - Math.PI / 2;
+    const minA = state.clock * 0.85 - Math.PI / 2;
+    ctx.strokeStyle = '#3e2723'; ctx.lineWidth = 3.5;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(hourA) * 14, cy + Math.sin(hourA) * 14); ctx.stroke();
+    ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(minA) * 20, cy + Math.sin(minA) * 20); ctx.stroke();
+
+    // 4: 山の大きな風景画
+    ctx.fillStyle = '#8d6e63';
+    roundRect(84, 134, 92, 72, 7); ctx.fill();
+    ctx.fillStyle = '#b3e5fc';
+    ctx.fillRect(92, 142, 76, 56);
+    ctx.fillStyle = '#ffee58';
+    ctx.beginPath(); ctx.arc(150, 156, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#66bb6a';
+    ctx.beginPath(); ctx.moveTo(92, 198); ctx.lineTo(122, 160); ctx.lineTo(152, 198); ctx.fill();
+    ctx.fillStyle = '#43a047';
+    ctx.beginPath(); ctx.moveTo(120, 198); ctx.lineTo(148, 166); ctx.lineTo(168, 198); ctx.fill();
+
+    // 5: お花の大きな額縁絵
+    ctx.fillStyle = '#8d6e63';
+    roundRect(694, 136, 68, 74, 7); ctx.fill();
+    ctx.fillStyle = '#fff8e1';
+    ctx.fillRect(702, 144, 52, 58);
+    ctx.fillStyle = '#43a047';
+    ctx.fillRect(726, 174, 4, 24);
+    ctx.fillStyle = '#ec407a';
+    for (let k = 0; k < 5; k++) {
+      const a = (k * Math.PI * 2) / 5;
+      ctx.beginPath(); ctx.arc(728 + Math.cos(a) * 9, 168 + Math.sin(a) * 9, 7, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#ffee58';
+    ctx.beginPath(); ctx.arc(728, 168, 6, 0, Math.PI * 2); ctx.fill();
+
+    // 6: カラフル三角ガーランド旗
+    const flagColors = ['#ff8a80', '#ffd180', '#ffff8d', '#80d8ff', '#ccff90', '#ea80fc'];
+    ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(28, 86); ctx.quadraticCurveTo(395, 132, 766, 86); ctx.stroke();
+    for (let i = 0; i < 16; i++) {
+      const t = (i + 0.5) / 16;
+      const fx = 28 + t * 738;
+      const fy = 86 + Math.sin(t * Math.PI) * 23;
+      ctx.fillStyle = flagColors[i % flagColors.length];
+      ctx.beginPath();
+      ctx.moveTo(fx - 14, fy); ctx.lineTo(fx + 14, fy); ctx.lineTo(fx, fy + 26);
+      ctx.closePath(); ctx.fill();
+    }
+
+    // 7: 天井ペンダントランプ
+    ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(390, 72); ctx.lineTo(390, 118); ctx.stroke();
+    ctx.fillStyle = '#ffb74d';
+    ctx.beginPath(); ctx.arc(390, 136, 30, Math.PI, 0); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#fff9c4';
+    ctx.beginPath(); ctx.arc(390, 139, 11, 0, Math.PI * 2); ctx.fill();
+
+    // 8: リビングの大判丸ラグ
+    ctx.fillStyle = '#ffe0b2';
+    ctx.beginPath(); ctx.ellipse(375, 642, 128, 78, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ff8a65'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.ellipse(375, 642, 112, 65, 0, 0, Math.PI * 2); ctx.stroke();
+
+    // 9: キッチンチェックマット
+    ctx.fillStyle = '#ffccbc';
+    roundRect(530, 416, 165, 54, 14); ctx.fill();
+    ctx.fillStyle = '#ff8a65';
+    for (let mx = 542; mx < 680; mx += 26) {
+      ctx.fillRect(mx, 425, 13, 16);
+      ctx.fillRect(mx + 13, 443, 13, 16);
+    }
+
+    // 14: 玄関マット
+    ctx.fillStyle = '#66bb6a';
+    roundRect(355, 875, 130, 56, 12); ctx.fill();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+    roundRect(365, 885, 110, 36, 8); ctx.stroke();
+
+    // 15: 庭の白い木の柵
+    ctx.fillStyle = '#f5ebe0';
+    ctx.fillRect(786, 268, 474, 9);
+    ctx.fillRect(786, 288, 474, 9);
+    for (let fx = 795; fx < 1255; fx += 30) {
+      roundRect(fx, 246, 16, 58, 5);
+      ctx.fill();
+    }
+
+    // 16: 庭の丸石の小道
+    const stones = [
+      [805, 558], [848, 564], [892, 558], [938, 565], [984, 562],
+      [1025, 578], [1030, 616], [1022, 868], [978, 892], [928, 902]
+    ];
+    ctx.fillStyle = '#cfd8dc';
+    for (const [sx, sy] of stones) {
+      ctx.beginPath(); ctx.ellipse(sx, sy, 19, 12, 0.1, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 溜まるもの(A-1): 掃除済みの床の大きなキラキラ星コレクション
+    for (const sp of state.floorSparkles) {
+      const pulse = 0.72 + 0.28 * Math.sin(state.clock * 4.5 + sp.phase);
+      drawStar(sp.x, sp.y, sp.size * pulse, sp.size * 0.42 * pulse, 4, 'rgba(255, 250, 160, 0.96)');
+    }
+  }
+
+  // =========================================================
+  // 14個の大きな家具＋テーブルに並ぶ大きなごちそう皿の描画
+  // =========================================================
+  function drawCookedDish(dish, scBoost = 1) {
+    const sc = (1 + (dish.pop || 0) * 0.45) * scBoost;
+    ctx.save();
+    ctx.translate(dish.x, dish.y);
+    ctx.scale(sc, sc);
+
+    // 大きな白い陶器のお皿
+    ctx.fillStyle = 'rgba(0,0,0,0.14)';
+    ctx.beginPath(); ctx.ellipse(0, 4, 24, 15, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#b0bec5';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(0, 0, 23, 15, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    switch (dish.kind) {
+      case 'omelette': // オムライス
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath(); ctx.ellipse(0, -2, 16, 10, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#e53935'; ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(-9, -2); ctx.quadraticCurveTo(-3, -6, 0, -2); ctx.quadraticCurveTo(4, 2, 9, -2);
+        ctx.stroke();
+        break;
+      case 'stew': // 具だくさんシチュー
+        ctx.fillStyle = '#8d6e63';
+        ctx.beginPath(); ctx.ellipse(0, -2, 16, 10, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ff7043';
+        ctx.beginPath(); ctx.arc(-5, -3, 4, 0, Math.PI * 2); ctx.arc(5, -1, 3.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#66bb6a';
+        ctx.beginPath(); ctx.arc(0, -4, 3, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'pancake': // バターパンケーキ
+        ctx.fillStyle = '#e69a45';
+        ctx.beginPath(); ctx.ellipse(0, 1, 14, 9, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffb74d';
+        ctx.beginPath(); ctx.ellipse(0, -3, 14, 9, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff59d';
+        roundRect(-4, -7, 8, 6, 2); ctx.fill();
+        break;
+      case 'tart': // ベリータルト
+        ctx.fillStyle = '#ffcc80';
+        ctx.beginPath(); ctx.arc(0, -2, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e53935';
+        for (const [bx, by] of [[-5, -3], [5, -3], [0, -6], [0, 1]]) {
+          ctx.beginPath(); ctx.arc(bx, by, 3.8, 0, Math.PI * 2); ctx.fill();
+        }
+        break;
+      case 'salad': // 彩りサラダ
+        ctx.fillStyle = '#66bb6a';
+        for (const [gx, gy] of [[-6, -2], [6, -2], [0, -5], [0, 1]]) {
+          ctx.beginPath(); ctx.arc(gx, gy, 6.5, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.fillStyle = '#ff5252';
+        ctx.beginPath(); ctx.arc(-4, -3, 3.5, 0, Math.PI * 2); ctx.arc(5, -1, 3.5, 0, Math.PI * 2); ctx.fill();
+        break;
+      case 'bread': // 焼きたてパン盛り
+        ctx.fillStyle = '#d79248';
+        ctx.beginPath();
+        ctx.ellipse(-5, -2, 9, 6, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(6, -1, 9, 6, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      default: // イチゴショートケーキ
+        ctx.fillStyle = '#fff8e1';
+        roundRect(-11, -10, 22, 14, 4); ctx.fill();
+        ctx.fillStyle = '#f48fb1';
+        ctx.fillRect(-11, -3, 22, 3);
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath(); ctx.arc(0, -12, 4.5, 0, Math.PI * 2); ctx.fill();
+        break;
+    }
+    ctx.restore();
+  }
+
+  function drawFurnitureItem(f) {
+    const x = f.x, y = f.y;
+    ctx.save();
+    switch (f.type) {
+      case 'bookshelf': // 1. 大きな絵本棚
+        ctx.fillStyle = '#795548';
+        roundRect(x - 52, y - 96, 104, 134, 8); ctx.fill();
+        ctx.fillStyle = '#4e342e';
+        ctx.fillRect(x - 43, y - 84, 86, 32);
+        ctx.fillRect(x - 43, y - 44, 86, 32);
+        ctx.fillRect(x - 43, y - 4,  86, 32);
+        const bCols = ['#ef5350', '#42a5f5', '#66bb6a', '#ffa726', '#ab47bc', '#ffee58'];
+        for (let row = 0; row < 3; row++) {
+          for (let b = 0; b < 6; b++) {
+            ctx.fillStyle = bCols[(row * 6 + b) % bCols.length];
+            roundRect(x - 40 + b * 13.5, y - 78 + row * 40, 11, 26, 2);
+            ctx.fill();
+          }
+        }
+        break;
+
+      case 'fireplace': // 2. レンガの大きな暖炉 + キャンドル飾り
+        ctx.fillStyle = '#a1887f';
+        ctx.fillRect(x - 24, 98, 48, y - 160);
+        ctx.fillStyle = '#bcaaa4';
+        roundRect(x - 58, y - 72, 116, 110, 8); ctx.fill();
+        ctx.fillStyle = '#795548';
+        roundRect(x - 66, y - 80, 132, 16, 6); ctx.fill();
+        ctx.fillStyle = '#3e2723';
+        ctx.beginPath();
+        ctx.arc(x, y + 8, 34, Math.PI, 0);
+        ctx.lineTo(x + 34, y + 38); ctx.lineTo(x - 34, y + 38);
+        ctx.closePath(); ctx.fill();
+        // 揺れる大きな炎
+        const fl = Math.sin(state.clock * 11) * 5;
+        ctx.fillStyle = '#ff7043';
+        ctx.beginPath();
+        ctx.moveTo(x - 22, y + 36);
+        ctx.quadraticCurveTo(x, y - 16 + fl, x + 22, y + 36);
+        ctx.fill();
+        ctx.fillStyle = '#ffee58';
+        ctx.beginPath();
+        ctx.moveTo(x - 11, y + 36);
+        ctx.quadraticCurveTo(x, y + 2 - fl, x + 11, y + 36);
+        ctx.fill();
+        // 飾り12: 暖炉の上の大きなキャンドルペア
+        ctx.fillStyle = '#fff8e1';
+        roundRect(x - 38, y - 102, 12, 22, 3); ctx.fill();
+        roundRect(x + 26, y - 102, 12, 22, 3); ctx.fill();
+        ctx.fillStyle = '#ffb300';
+        ctx.beginPath();
+        ctx.arc(x - 32, y - 108, 5, 0, Math.PI * 2);
+        ctx.arc(x + 32, y - 108, 5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'wardrobe': // 3. 木の洋服ダンス
+        ctx.fillStyle = '#8d6e63';
+        roundRect(x - 46, y - 82, 92, 124, 8); ctx.fill();
+        ctx.fillStyle = '#a1887f';
+        roundRect(x - 38, y - 72, 34, 104, 5); ctx.fill();
+        roundRect(x + 4,  y - 72, 34, 104, 5); ctx.fill();
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath();
+        ctx.arc(x - 10, y - 18, 4.5, 0, Math.PI * 2);
+        ctx.arc(x + 10, y - 18, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'bed': // 4. ふかふか大きなベッド + オルゴール箱
+        ctx.fillStyle = '#795548';
+        roundRect(x - 98, y - 52, 196, 98, 14); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        roundRect(x - 86, y - 38, 54, 70, 12); ctx.fill();
+        ctx.fillStyle = '#ff80ab';
+        roundRect(x - 26, y - 40, 114, 74, 14); ctx.fill();
+        ctx.fillStyle = '#f8bbd0';
+        roundRect(x - 26, y - 40, 28, 74, 8); ctx.fill();
+        drawStar(x + 36, y - 3, 14, 6, 5, '#fff59d');
+        // 飾り13: ベッド脇のオルゴール箱
+        ctx.fillStyle = '#8d6e63';
+        roundRect(195, 586, 46, 36, 6); ctx.fill();
+        ctx.fillStyle = '#ffd54f';
+        roundRect(201, 593, 34, 18, 4); ctx.fill();
+        break;
+
+      case 'sofa': // 5. 緑のワイドソファ + クッション2個
+        ctx.fillStyle = '#43a047';
+        roundRect(x - 86, y - 44, 172, 76, 20); ctx.fill();
+        ctx.fillStyle = '#66bb6a';
+        roundRect(x - 72, y - 18, 144, 44, 12); ctx.fill();
+        // 飾り10: 赤クッション
+        ctx.fillStyle = '#ef5350';
+        roundRect(x - 64, y - 32, 36, 32, 9); ctx.fill();
+        // 飾り11: 星の黄クッション
+        ctx.fillStyle = '#ffee58';
+        roundRect(x + 26, y - 32, 36, 32, 9); ctx.fill();
+        drawStar(x + 44, y - 16, 10, 4.5, 5, '#fb8c00');
+        break;
+
+      case 'sidetable': // 6. 丸サイドテーブル
+        ctx.fillStyle = '#8d6e63';
+        ctx.fillRect(x - 6, y, 12, 26);
+        ctx.fillStyle = '#bcaaa4';
+        ctx.beginPath(); ctx.ellipse(x, y - 8, 34, 22, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff8e1';
+        ctx.beginPath(); ctx.ellipse(x, y - 10, 26, 16, 0, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'kitchen': // 7. 大きなキッチン台・まな板と野菜・コンロと大鍋
+        ctx.fillStyle = '#ffe0b2';
+        roundRect(x - 84, y - 40, 168, 86, 10); ctx.fill();
+        ctx.fillStyle = '#bcaaa4';
+        roundRect(x - 86, y - 44, 172, 24, 7); ctx.fill();
+        // 大きなまな板と切っている野菜(ニンジン＆トマト)
+        ctx.fillStyle = '#ffb74d';
+        roundRect(x - 68, y - 38, 56, 26, 6); ctx.fill();
+        ctx.fillStyle = '#ff5722';
+        ctx.beginPath();
+        ctx.ellipse(x - 46, y - 26, 12, 6, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#43a047';
+        ctx.beginPath(); ctx.arc(x - 32, y - 28, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath(); ctx.arc(x - 24, y - 24, 7, 0, Math.PI * 2); ctx.fill();
+
+        // コンロの五徳とグツグツ煮える大きな両手鍋
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath(); ctx.ellipse(x + 36, y - 24, 26, 14, 0, 0, Math.PI * 2); ctx.fill();
+        // コンロの赤い火
+        ctx.fillStyle = '#ff5252';
+        ctx.beginPath(); ctx.ellipse(x + 36, y - 20, 20, 8, 0, 0, Math.PI * 2); ctx.fill();
+        // 大鍋本体
+        ctx.fillStyle = '#ff7043';
+        roundRect(x + 12, y - 48, 48, 32, 9); ctx.fill();
+        ctx.strokeStyle = '#d84315'; ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x + 6,  y - 34); ctx.lineTo(x + 13, y - 34);
+        ctx.moveTo(x + 59, y - 34); ctx.lineTo(x + 66, y - 34);
+        ctx.stroke();
+        // 鍋の中のグツグツシチュー
+        ctx.fillStyle = '#ffcc80';
+        ctx.beginPath(); ctx.ellipse(x + 36, y - 44, 20, 9, 0, 0, Math.PI * 2); ctx.fill();
+        const bub = Math.sin(state.clock * 9) * 2;
+        ctx.fillStyle = '#fff8e1';
+        ctx.beginPath();
+        ctx.arc(x + 29, y - 44 + bub, 3.5, 0, Math.PI * 2);
+        ctx.arc(x + 42, y - 43 - bub, 4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'cupboard': // 8. 食器棚 (お皿とボウルが見える)
+        ctx.fillStyle = '#8d6e63';
+        roundRect(x - 42, y - 82, 84, 126, 8); ctx.fill();
+        ctx.fillStyle = '#e1f5fe';
+        roundRect(x - 33, y - 72, 66, 56, 6); ctx.fill();
+        ctx.fillStyle = '#ff8a80';
+        ctx.beginPath();
+        ctx.arc(x - 15, y - 40, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath();
+        ctx.arc(x + 15, y - 40, 12, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'diningtable': // 9. ごちそうダイニングテーブル + 溜まり続ける大きな料理皿コレクション
+        ctx.fillStyle = '#6d4c41';
+        ctx.fillRect(x - 66, y + 10, 12, 36);
+        ctx.fillRect(x + 54, y + 10, 12, 36);
+        ctx.fillStyle = '#c88d55';
+        roundRect(x - 84, y - 46, 168, 80, 22); ctx.fill();
+        ctx.fillStyle = '#fff8e1';
+        roundRect(x - 70, y - 36, 140, 60, 16); ctx.fill();
+        // テーブルクロスに並んだ大きなごちそう皿
+        for (const dish of state.cookedDishes) {
+          drawCookedDish(dish, 1.0);
+        }
+        break;
+
+      case 'chairL': // 10. ダイニング椅子(左)
+      case 'chairR': // 11. ダイニング椅子(右)
+        ctx.fillStyle = '#8d6e63';
+        roundRect(x - 24, y - 42, 48, 26, 7); ctx.fill();
+        roundRect(x - 24, y - 14, 48, 36, 8); ctx.fill();
+        ctx.fillStyle = '#ffab91';
+        roundRect(x - 18, y - 10, 36, 26, 6); ctx.fill();
+        break;
+
+      case 'coatrack': // 12. 帽子とマフラーの玄関コート掛け
+        ctx.strokeStyle = '#5d4037'; ctx.lineWidth = 7;
+        ctx.beginPath();
+        ctx.moveTo(x, y + 30); ctx.lineTo(x, y - 62);
+        ctx.moveTo(x - 24, y + 32); ctx.lineTo(x + 24, y + 32);
+        ctx.moveTo(x - 22, y - 46); ctx.lineTo(x + 22, y - 46);
+        ctx.stroke();
+        // 麦わら帽子と赤いマフラー
+        ctx.fillStyle = '#ffd54f';
+        ctx.beginPath(); ctx.ellipse(x - 18, y - 52, 18, 9, -0.2, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(x - 18, y - 56, 10, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ef5350';
+        roundRect(x + 8, y - 46, 12, 34, 5); ctx.fill();
+        break;
+
+      case 'greenhouse': // 13. 庭の温室シェルフ
+        ctx.fillStyle = '#795548';
+        roundRect(x - 60, y - 66, 120, 106, 8); ctx.fill();
+        ctx.fillStyle = 'rgba(225, 245, 254, 0.78)';
+        roundRect(x - 50, y - 56, 100, 84, 6); ctx.fill();
+        for (let i = 0; i < 3; i++) {
+          const px = x - 32 + i * 32;
+          ctx.fillStyle = '#d87a56';
+          ctx.fillRect(px - 9, y - 6, 18, 18);
+          ctx.fillStyle = '#43a047';
+          ctx.beginPath(); ctx.arc(px, y - 15, 11, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = i === 1 ? '#ffeb3b' : '#ff80ab';
+          ctx.beginPath(); ctx.arc(px, y - 22, 5, 0, Math.PI * 2); ctx.fill();
+        }
+        break;
+
+      case 'bench': // 14. 庭のウッドベンチ
+        ctx.fillStyle = '#795548';
+        roundRect(x - 68, y - 34, 136, 26, 6); ctx.fill();
+        ctx.fillStyle = '#a1887f';
+        roundRect(x - 72, y - 4, 144, 22, 6); ctx.fill();
+        ctx.fillStyle = '#4e342e';
+        ctx.fillRect(x - 58, y + 18, 12, 18);
+        ctx.fillRect(x + 46, y + 18, 12, 18);
+        break;
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 22個の大きな植物・大輪の花描画 (種類がはっきり分かる絵)
+  // =========================================================
+  function drawPlant(p) {
+    const sway = Math.sin(state.clock * 2.5 + p.phase) * (6 + p.bloom * 6);
+    ctx.save();
+    ctx.translate(p.x, p.y);
+
+    if (p.indoor) {
+      // 室内の大きな観葉植物ポット
+      ctx.fillStyle = '#d87a56';
+      ctx.beginPath();
+      ctx.moveTo(-22, -10); ctx.lineTo(22, -10); ctx.lineTo(16, 24); ctx.lineTo(-16, 24);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = '#bf6343';
+      roundRect(-25, -16, 50, 8, 4); ctx.fill();
+
+      ctx.save();
+      ctx.rotate(sway * 0.018);
+      if (p.kind === 'cactus') {
+        // 丸サボテンとピンクの花
+        ctx.fillStyle = '#66bb6a';
+        roundRect(-12, -54, 24, 42, 12); ctx.fill();
+        ctx.beginPath();
+        ctx.arc(-16, -34, 8, 0, Math.PI * 2);
+        ctx.arc(16, -38, 8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff4081';
+        ctx.beginPath(); ctx.arc(0, -58, 8, 0, Math.PI * 2); ctx.fill();
+      } else {
+        // 大きな葉が広がるモンステラ・ポトス・ゼラニウム
+        ctx.fillStyle = p.color;
+        for (let a = -0.65; a <= 0.65; a += 0.325) {
+          ctx.beginPath();
+          ctx.ellipse(a * 28, -32 - Math.abs(a) * 6, 12, 22, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (p.kind === 'geranium') {
+          ctx.fillStyle = '#ff5252';
+          ctx.beginPath();
+          ctx.arc(-10, -52, 9, 0, Math.PI * 2);
+          ctx.arc(10, -48, 9, 0, Math.PI * 2);
+          ctx.arc(0, -60, 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    } else {
+      // お庭の花壇の花 (成長度 p.bloom: 双葉 -> つぼみ -> 種類ごとの大きな満開花！)
+      const h = 18 + p.bloom * 38;
+      ctx.strokeStyle = '#388e3c';
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(0, 12);
+      ctx.quadraticCurveTo(sway * 0.5, 12 - h * 0.5, sway, 12 - h);
+      ctx.stroke();
+
+      // 大きな葉っぱ
+      ctx.fillStyle = '#66bb6a';
+      ctx.beginPath();
+      ctx.ellipse(-12, 2, 12, 6, -0.45, 0, Math.PI * 2);
+      ctx.ellipse(12, 2, 12, 6, 0.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      const fx = sway;
+      const fy = 12 - h;
+      if (p.bloom < 0.6) {
+        // ふっくら大きなつぼみ
+        ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.ellipse(fx, fy, 9 * (0.6 + p.bloom), 12 * (0.6 + p.bloom), 0, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const sc = 0.75 + (p.bloom - 0.6) * 1.1;
+        ctx.save();
+        ctx.translate(fx, fy);
+        ctx.scale(sc, sc);
+
+        if (p.kind === 'tulip') {
+          // チューリップのカップ型花びら
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(0, 2, 16, 0, Math.PI);
+          ctx.lineTo(-16, -14);
+          ctx.lineTo(-7, -6);
+          ctx.lineTo(0, -16);
+          ctx.lineTo(7, -6);
+          ctx.lineTo(16, -14);
+          ctx.closePath();
+          ctx.fill();
+        } else if (p.kind === 'sunflower') {
+          // 大輪のひまわり
+          ctx.fillStyle = '#fdd835';
+          for (let k = 0; k < 12; k++) {
+            const ka = (k * Math.PI) / 6 + state.clock * 0.2;
+            ctx.beginPath();
+            ctx.ellipse(Math.cos(ka) * 15, Math.sin(ka) * 15, 8, 5, ka, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#5d4037';
+          ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+        } else if (p.kind === 'lavender') {
+          // 穂が重なるラベンダー
+          ctx.fillStyle = p.color;
+          for (let row = 0; row < 4; row++) {
+            ctx.beginPath();
+            ctx.ellipse(-5, -row * 7, 6, 4.5, -0.3, 0, Math.PI * 2);
+            ctx.ellipse(5, -row * 7, 6, 4.5, 0.3, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          // バラ・パンジー・デイジー・ゆり (華やかな丸花びら)
+          ctx.fillStyle = p.color;
+          for (let k = 0; k < 6; k++) {
+            const ka = (k * Math.PI) / 3 + state.clock * 0.22;
+            ctx.beginPath();
+            ctx.arc(Math.cos(ka) * 11, Math.sin(ka) * 11, 10, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = '#fff59d';
+          ctx.beginPath(); ctx.arc(0, 0, 7, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 24個の触ると倒れる物描画 (すべて固有の大きな絵・小さな点の瓶ゼロ！)
+  // =========================================================
+  function drawToppleItem(it) {
+    ctx.save();
+    ctx.translate(it.x, it.y);
+
+    // くっきりした床影
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath(); ctx.ellipse(0, 6, 24, 9, 0, 0, Math.PI * 2); ctx.fill();
+
+    const wob = it.wobble > 0 ? Math.sin(state.clock * 28) * it.wobble * 0.25 : 0;
+    ctx.rotate(it.angle + wob);
+
+    switch (it.type) {
+      case 'blocksA': // 1. 3段積み木のお城
+        ctx.fillStyle = '#ef5350';
+        roundRect(-18, -20, 36, 20, 3); ctx.fill();
+        ctx.fillStyle = '#ffd54f';
+        roundRect(-14, -38, 28, 18, 3); ctx.fill();
+        ctx.fillStyle = '#42a5f5';
+        ctx.beginPath();
+        ctx.moveTo(-17, -38); ctx.lineTo(17, -38); ctx.lineTo(0, -58);
+        ctx.closePath(); ctx.fill();
+        break;
+
+      case 'horse': // 2. 木馬のおもちゃ
+        ctx.strokeStyle = '#e53935'; ctx.lineWidth = 5;
+        ctx.beginPath(); ctx.arc(0, -14, 24, 0.2, Math.PI - 0.2); ctx.stroke();
+        ctx.fillStyle = '#ffb74d';
+        roundRect(-16, -30, 32, 18, 6); ctx.fill();
+        ctx.fillRect(-13, -14, 5, 16);
+        ctx.fillRect(8, -14, 5, 16);
+        ctx.beginPath(); ctx.arc(13, -37, 10, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#5d4037';
+        ctx.beginPath(); ctx.arc(15, -39, 2, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'yarn': // 3. 毛糸玉のかご
+        ctx.fillStyle = '#c89f74';
+        roundRect(-20, -20, 40, 20, 7); ctx.fill();
+        ctx.fillStyle = '#f06292';
+        ctx.beginPath(); ctx.arc(-7, -25, 12, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#4fc3f7';
+        ctx.beginPath(); ctx.arc(9, -23, 10, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 3;
+        ctx.beginPath(); ctx.moveTo(-2, -26); ctx.lineTo(16, -44); ctx.stroke();
+        break;
+
+      case 'teddy': // 4. リボンのくまぬいぐるみ
+        ctx.fillStyle = '#a1887f';
+        ctx.beginPath();
+        ctx.arc(0, -17, 16, 0, Math.PI * 2);
+        ctx.arc(0, -38, 13, 0, Math.PI * 2);
+        ctx.arc(-11, -48, 5.5, 0, Math.PI * 2);
+        ctx.arc(11, -48, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath(); ctx.arc(0, -36, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e53935';
+        roundRect(-8, -28, 16, 5, 2); ctx.fill();
+        break;
+
+      case 'vaseBlue': // 5. 一輪挿しの青い花瓶
+        ctx.fillStyle = '#29b6f6';
+        ctx.beginPath(); ctx.ellipse(0, -16, 15, 18, 0, 0, Math.PI * 2); ctx.fill();
+        roundRect(-7, -38, 14, 10, 3); ctx.fill();
+        ctx.strokeStyle = '#43a047'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(0, -38); ctx.lineTo(0, -52); ctx.stroke();
+        ctx.fillStyle = '#ffee58';
+        ctx.beginPath(); ctx.arc(0, -54, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ff8f00';
+        ctx.beginPath(); ctx.arc(0, -54, 4, 0, Math.PI * 2); ctx.fill();
+        break;
+
+      case 'honey': // 6. はちみつ壺
+        ctx.fillStyle = '#ffca28';
+        ctx.beginPath(); ctx.ellipse(0, -18, 17, 19, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffb300';
+        roundRect(-13, -38, 26, 8, 4); ctx.fill();
+        ctx.fillStyle = '#fff8e1';
+        roundRect(-11, -22, 22, 10, 3); ctx.fill();
+        ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.moveTo(4, -38); ctx.lineTo(12, -50); ctx.stroke();
+        break;
+
+      case 'herbJar': // 7. 葉っぱ入りハーブガラス瓶
+        ctx.fillStyle = '#c8e6c9';
+        ctx.strokeStyle = '#81c784'; ctx.lineWidth = 2.5;
+        roundRect(-14, -36, 28, 36, 8); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#43a047';
+        ctx.beginPath();
+        ctx.ellipse(-4, -18, 6, 10, -0.4, 0, Math.PI * 2);
+        ctx.ellipse(5, -16, 6, 10, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#8d6e63';
+        roundRect(-11, -43, 22, 8, 3); ctx.fill();
+        break;
+
+      case 'jam': // 8. イチゴジャム瓶
+        ctx.fillStyle = '#ef5350';
+        roundRect(-15, -34, 30, 34, 8); ctx.fill();
+        ctx.fillStyle = '#fff8e1';
+        roundRect(-10, -24, 20, 14, 4); ctx.fill();
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath(); ctx.arc(0, -17, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ff8a80';
+        roundRect(-17, -40, 34, 8, 4); ctx.fill();
+        break;
+
+      case 'milk': // 9. 白い大きなミルク瓶
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#cfd8dc'; ctx.lineWidth = 2;
+        roundRect(-13, -34, 26, 34, 7); ctx.fill(); ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-11, -34); ctx.lineTo(-7, -48); ctx.lineTo(7, -48); ctx.lineTo(11, -34);
+        ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#42a5f5';
+        roundRect(-9, -53, 18, 6, 3); ctx.fill();
+        ctx.fillRect(-12, -22, 24, 7);
+        break;
+
+      case 'plates': // 10. 重なった色皿タワー
+        const pCols = ['#4fc3f7', '#ffd54f', '#ff8a65', '#aed581'];
+        for (let i = 0; i < 4; i++) {
+          ctx.fillStyle = pCols[i];
+          ctx.beginPath(); ctx.ellipse(0, -5 - i * 8, 19 - i, 7, 0, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+        }
+        break;
+
+      case 'teapot': // 11. 水玉ティーポット
+        ctx.fillStyle = '#ce93d8';
+        ctx.beginPath(); ctx.ellipse(0, -17, 19, 16, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#ce93d8'; ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(15, -18); ctx.lineTo(25, -28);
+        ctx.arc(-15, -18, 8, Math.PI * 0.5, Math.PI * 1.5);
+        ctx.stroke();
+        ctx.fillStyle = '#ab47bc';
+        ctx.beginPath(); ctx.arc(0, -34, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-6, -18, 3, 0, Math.PI * 2);
+        ctx.arc(6, -15, 3, 0, Math.PI * 2);
+        ctx.arc(0, -24, 3, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'teacup': // 12. 大きなティーカップ＆ソーサー
+        ctx.fillStyle = '#f8bbd0';
+        ctx.beginPath(); ctx.ellipse(0, -4, 21, 6, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#f06292';
+        ctx.beginPath();
+        ctx.arc(0, -18, 15, 0, Math.PI);
+        ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#f06292'; ctx.lineWidth = 3.5;
+        ctx.beginPath(); ctx.arc(15, -13, 5, -Math.PI * 0.5, Math.PI * 0.5); ctx.stroke();
+        break;
+
+      case 'apples': // 13. 山盛りリンゴかご
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath();
+        ctx.arc(-9, -22, 9, 0, Math.PI * 2);
+        ctx.arc(9, -22, 9, 0, Math.PI * 2);
+        ctx.arc(0, -30, 9.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#b88655';
+        roundRect(-20, -19, 40, 19, 7); ctx.fill();
+        break;
+
+      case 'bookstack': // 14. 絵本の積み重ね
+        const bkCols = ['#5c6bc0', '#ef5350', '#26a69a', '#ffa726'];
+        for (let i = 0; i < 4; i++) {
+          ctx.fillStyle = bkCols[i];
+          roundRect(-18 + (i % 2) * 2, -9 - i * 9, 36, 9, 3); ctx.fill();
+          ctx.fillStyle = '#fff8e1';
+          ctx.fillRect(-13 + (i % 2) * 2, -7 - i * 9, 26, 4);
+        }
+        break;
+
+      case 'alarm': // 15. ベル付き目覚まし時計
+        ctx.fillStyle = '#ffb300';
+        ctx.beginPath();
+        ctx.arc(-13, -36, 7, 0, Math.PI * 2);
+        ctx.arc(13, -36, 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#26a69a';
+        ctx.beginPath(); ctx.arc(0, -20, 18, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(0, -20, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#37474f'; ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(0, -20); ctx.lineTo(0, -28); ctx.moveTo(0, -20); ctx.lineTo(7, -20); ctx.stroke();
+        break;
+
+      case 'train': // 16. 木の汽車ぽっぽ
+        ctx.fillStyle = '#42a5f5';
+        roundRect(-20, -24, 26, 16, 4); ctx.fill();
+        ctx.fillStyle = '#ef5350';
+        roundRect(2, -36, 18, 28, 4); ctx.fill();
+        ctx.fillStyle = '#ffd54f';
+        ctx.fillRect(-14, -34, 8, 10);
+        ctx.fillStyle = '#37474f';
+        ctx.beginPath();
+        ctx.arc(-11, -6, 7, 0, Math.PI * 2);
+        ctx.arc(11, -6, 7, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'lantern': // 17. 光るガラスランタン
+        ctx.fillStyle = '#5d4037';
+        roundRect(-14, -6, 28, 6, 2); ctx.fill();
+        ctx.fillStyle = 'rgba(255, 241, 118, 0.9)';
+        roundRect(-11, -32, 22, 26, 5); ctx.fill();
+        ctx.fillStyle = '#ff8f00';
+        ctx.beginPath(); ctx.arc(0, -17, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#5d4037';
+        ctx.beginPath(); ctx.moveTo(-15, -32); ctx.lineTo(15, -32); ctx.lineTo(0, -44); ctx.closePath(); ctx.fill();
+        break;
+
+      case 'tinbucket': // 18. 泡立つブリキバケツ
+        ctx.fillStyle = '#90a4ae';
+        ctx.beginPath();
+        ctx.moveTo(-18, -32); ctx.lineTo(18, -32); ctx.lineTo(14, 0); ctx.lineTo(-14, 0);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#e1f5fe';
+        ctx.beginPath();
+        ctx.arc(-8, -35, 7, 0, Math.PI * 2);
+        ctx.arc(2, -37, 8, 0, Math.PI * 2);
+        ctx.arc(10, -34, 6, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'milkcan': // 19. 牧場の牛乳缶
+        ctx.fillStyle = '#ffe082';
+        roundRect(-15, -34, 30, 34, 6); ctx.fill();
+        ctx.fillStyle = '#ffb300';
+        roundRect(-11, -46, 22, 14, 4); ctx.fill();
+        roundRect(-14, -50, 28, 5, 2); ctx.fill();
+        break;
+
+      case 'claypotA': // 20. 素焼きの植木鉢と双葉
+        ctx.fillStyle = '#d87a56';
+        ctx.beginPath();
+        ctx.moveTo(-18, -30); ctx.lineTo(18, -30); ctx.lineTo(13, 0); ctx.lineTo(-13, 0);
+        ctx.closePath(); ctx.fill();
+        roundRect(-20, -36, 40, 7, 3); ctx.fill();
+        ctx.fillStyle = '#66bb6a';
+        ctx.beginPath();
+        ctx.ellipse(-6, -40, 7, 4, -0.4, 0, Math.PI * 2);
+        ctx.ellipse(6, -40, 7, 4, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+
+      case 'claypotB': // 21. 青しま模様の植木鉢
+        ctx.fillStyle = '#eceff1';
+        ctx.beginPath();
+        ctx.moveTo(-18, -30); ctx.lineTo(18, -30); ctx.lineTo(13, 0); ctx.lineTo(-13, 0);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#29b6f6';
+        ctx.fillRect(-15, -22, 30, 6);
+        ctx.fillRect(-14, -11, 28, 5);
+        break;
+
+      case 'pinwheel': // 22. くるくる回るカラフルかざぐるま
+        ctx.strokeStyle = '#8d6e63'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -34); ctx.stroke();
+        ctx.save();
+        ctx.translate(0, -36);
+        ctx.rotate(it.fallen ? 0.5 : state.clock * 3.5);
+        const pwCols = ['#ff5252', '#ffee58', '#40c4ff', '#69f0ae'];
+        for (let k = 0; k < 4; k++) {
+          ctx.rotate(Math.PI / 2);
+          ctx.fillStyle = pwCols[k];
+          ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(14, -6); ctx.lineTo(18, 8); ctx.closePath(); ctx.fill();
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.arc(0, 0, 4, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        break;
+
+      case 'miniCan': // 23. 黄色いブリキ水差し
+        ctx.fillStyle = '#fdd835';
+        roundRect(-15, -28, 28, 28, 7); ctx.fill();
+        ctx.strokeStyle = '#fbc02d'; ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.moveTo(12, -12); ctx.lineTo(25, -26);
+        ctx.arc(-1, -28, 11, Math.PI, 0);
+        ctx.stroke();
+        break;
+
+      case 'gnome': // 24. 赤とんがり帽子の庭の小人
+        ctx.fillStyle = '#1e88e5';
+        roundRect(-14, -24, 28, 24, 7); ctx.fill();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath(); ctx.arc(0, -30, 11, 0, Math.PI * 2); ctx.fill();
+        // 白いおひげ
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath(); ctx.moveTo(-10, -27); ctx.lineTo(10, -27); ctx.lineTo(0, -13); ctx.closePath(); ctx.fill();
+        // 赤いとんがり帽子
+        ctx.fillStyle = '#e53935';
+        ctx.beginPath(); ctx.moveTo(-15, -36); ctx.lineTo(15, -36); ctx.lineTo(0, -62); ctx.closePath(); ctx.fill();
+        break;
+    }
+
+    if (it.fallen) {
+      ctx.strokeStyle = '#ff5722';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(0, -46, 8, 0, Math.PI * 1.5); ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 小さな人形の子 (身長約152px：2倍以上の大きさ＆仕事動作がひと目で分かる！)
+  // =========================================================
+  function drawDoll() {
+    ctx.save();
+    ctx.translate(doll.x, doll.y);
+
+    const isSleeping = doll.mode === 'SLEEPING' && Math.hypot(doll.x - 148, doll.y - 712) < 14;
+    const isShocked = doll.mode === 'SHOCKED';
+    const isWorkingHere = doll.mode === 'WORKING' && (
+      (state.stage === 0 && doll.targetDust && Math.hypot(doll.x - (doll.targetDust.x - 42), doll.y - (doll.targetDust.y + 14)) < 12) ||
+      (state.stage === 1 && doll.workTimer > 0) ||
+      (state.stage === 2 && doll.workTimer > 0)
+    );
+
+    const bounce = isShocked
+      ? Math.abs(Math.sin(doll.actionPhase * 1.5)) * -18
+      : (isSleeping ? 0 : Math.abs(Math.sin(doll.walkPhase)) * -7);
+
+    // 大きな足元の影
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.ellipse(0, 10, 38, 13, 0, 0, Math.PI * 2); ctx.fill();
+
+    // 見守りレベルが上がると輝くオーラ
+    if (state.skillLevel >= 2 && !isShocked) {
+      ctx.fillStyle = `rgba(255, 241, 118, ${0.16 + state.skillLevel * 0.04})`;
+      ctx.beginPath();
+      ctx.arc(0, -56, 62 + Math.sin(state.clock * 5) * 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.translate(0, bounce);
+    if (isSleeping) {
+      ctx.rotate(-0.16);
+    }
+
+    // 掃く・かき混ぜる・水をやる時の上半身の元気な傾き
+    let bodyTilt = 0;
+    if (isWorkingHere) {
+      bodyTilt = Math.sin(doll.actionPhase) * 0.1;
+    }
+    ctx.rotate(bodyTilt);
+
+    // トコトコ動く革靴
+    const footL = isSleeping ? 0 : Math.sin(doll.walkPhase) * 10;
+    const footR = isSleeping ? 0 : -Math.sin(doll.walkPhase) * 10;
+    ctx.fillStyle = '#5d4037';
+    ctx.beginPath();
+    ctx.ellipse(-15, 4 + footL * 0.45, 13, 8, 0, 0, Math.PI * 2);
+    ctx.ellipse(15, 4 + footR * 0.45, 13, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // オレンジのワンピース＆白いエプロン (大きく絵本らしいシルエット)
+    ctx.fillStyle = '#ff7043';
+    ctx.beginPath();
+    ctx.moveTo(-22, -54); ctx.lineTo(22, -54); ctx.lineTo(36, 0); ctx.lineTo(-36, 0);
+    ctx.closePath(); ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(-16, -50); ctx.lineTo(16, -50); ctx.lineTo(26, -2); ctx.lineTo(-26, -2);
+    ctx.closePath(); ctx.fill();
+    // エプロンのポケット
+    ctx.strokeStyle = '#cfd8dc'; ctx.lineWidth = 2;
+    roundRect(-10, -24, 20, 14, 4); ctx.stroke();
+
+    // 丸い大きなお顔 (半径34px = 直径68px)
+    ctx.fillStyle = '#ffe0b2';
+    ctx.beginPath(); ctx.arc(0, -80, 34, 0, Math.PI * 2); ctx.fill();
+
+    // 栗色の前髪とおさげ
+    ctx.fillStyle = '#5d4037';
+    ctx.beginPath();
+    ctx.arc(-30, -68, 10, 0, Math.PI * 2);
+    ctx.arc(30, -68, 10, 0, Math.PI * 2);
+    ctx.arc(0, -87, 34, Math.PI * 1.06, Math.PI * 1.94);
+    ctx.fill();
+
+    // 大きなとんがり帽子 (夜は紫のナイトキャップ、昼間はエメラルドのとんがり帽)
+    ctx.fillStyle = state.stage === 3 ? '#7e57c2' : '#26a69a';
+    ctx.beginPath();
+    ctx.moveTo(-35, -98);
+    ctx.lineTo(35, -98);
+    ctx.lineTo(isSleeping ? -22 : 4, -148);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fff59d';
+    ctx.beginPath(); ctx.arc(isSleeping ? -22 : 4, -148, 9, 0, Math.PI * 2); ctx.fill();
+
+    // りんごほっぺ
+    ctx.fillStyle = 'rgba(255, 105, 135, 0.55)';
+    ctx.beginPath();
+    ctx.arc(-20, -72, 7.5, 0, Math.PI * 2);
+    ctx.arc(20, -72, 7.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 表情描画
+    ctx.strokeStyle = '#3e2723';
+    ctx.fillStyle = '#3e2723';
+    ctx.lineWidth = 3.6;
+    ctx.lineCap = 'round';
+
+    if (isShocked || doll.mode === 'REPAIRING') {
+      // こちらを向いて大きな困り眉・うるうる目・波口・汗
+      ctx.beginPath();
+      ctx.moveTo(-22, -94); ctx.lineTo(-9, -87);
+      ctx.moveTo(22, -94);  ctx.lineTo(9, -87);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(-13, -79, 5.8, 0, Math.PI * 2);
+      ctx.arc(13, -79, 5.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-15, -81, 2.2, 0, Math.PI * 2);
+      ctx.arc(11, -81, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(-10, -61);
+      ctx.quadraticCurveTo(-5, -66, 0, -61);
+      ctx.quadraticCurveTo(5, -56, 10, -61);
+      ctx.stroke();
+
+      // 大きな青い汗しずく
+      ctx.fillStyle = '#29b6f6';
+      ctx.beginPath();
+      ctx.moveTo(38, -100);
+      ctx.quadraticCurveTo(46, -86, 38, -82);
+      ctx.quadraticCurveTo(30, -86, 38, -100);
+      ctx.fill();
+    } else if (isSleeping) {
+      // 幸せそうな眠り顔
+      ctx.beginPath();
+      ctx.arc(-13, -79, 6.5, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(13, -79, 6.5, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -66, 8, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+    } else {
+      const lookX = doll.facing * 4;
+      if (doll.isBlinking) {
+        ctx.beginPath();
+        ctx.moveTo(-19 + lookX, -79); ctx.lineTo(-7 + lookX, -79);
+        ctx.moveTo(7 + lookX, -79);   ctx.lineTo(19 + lookX, -79);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(-13 + lookX, -79, 5.2, 0, Math.PI * 2);
+        ctx.arc(13 + lookX, -79, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-14 + lookX, -81, 1.8, 0, Math.PI * 2);
+        ctx.arc(12 + lookX, -81, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.beginPath();
+      ctx.arc(lookX, -67, 8, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+
+      // ごきげん鼻歌の音符
+      if (state.skillLevel >= 2) {
+        const ny = -156 - Math.sin(state.clock * 5) * 7;
+        ctx.fillStyle = '#ec407a';
+        ctx.beginPath(); ctx.arc(32, ny, 6, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#ec407a'; ctx.lineWidth = 3.2;
+        ctx.beginPath(); ctx.moveTo(37, ny); ctx.lineTo(37, ny - 18); ctx.lineTo(48, ny - 14); ctx.stroke();
+      }
+    }
+
+    // 腕と「大きく読める仕事道具アクション」！
+    if (isShocked) {
+      // 困って両手をほっぺに当てるポーズ
+      ctx.strokeStyle = '#ff7043'; ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.moveTo(-22, -44); ctx.lineTo(-28, -66);
+      ctx.moveTo(22, -44);  ctx.lineTo(28, -66);
+      ctx.stroke();
+      ctx.fillStyle = '#ffe0b2';
+      ctx.beginPath();
+      ctx.arc(-28, -68, 8, 0, Math.PI * 2);
+      ctx.arc(28, -68, 8, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (!isSleeping) {
+      ctx.save();
+      ctx.scale(doll.facing, 1);
+
+      if (doll.heldTool === 'broom') {
+        // ほうきを両手で持って大きく左右にサッサッと掃く動作！
+        const sweepAngle = Math.sin(doll.actionPhase) * 0.52;
+        const sweepX = Math.sin(doll.actionPhase) * 18;
+        ctx.save();
+        ctx.translate(22 + sweepX * 0.4, -36);
+        ctx.rotate(sweepAngle - 0.25);
+        // 長い柄と大きな穂先 (全長約105px)
+        drawToolIcon('broom', 8, 16, 1.55);
+        // ほうきの穂先の動き軌跡ライン
+        if (isWorkingHere) {
+          ctx.strokeStyle = 'rgba(255, 245, 157, 0.75)';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.arc(8, 56, 28, 0.2, Math.PI - 0.2);
+          ctx.stroke();
+        }
+        ctx.restore();
+        // 両手
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(16 + sweepX * 0.3, -40, 8, 0, Math.PI * 2);
+        ctx.arc(26 + sweepX * 0.5, -26, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (doll.heldTool === 'ladle') {
+        // 大きなおたまを持って鍋をぐるぐるかき混ぜる動作！
+        const stirX = Math.cos(doll.actionPhase) * 16;
+        const stirY = Math.sin(doll.actionPhase) * 8;
+        ctx.strokeStyle = '#ff7043'; ctx.lineWidth = 10;
+        ctx.beginPath(); ctx.moveTo(16, -42); ctx.lineTo(34 + stirX * 0.5, -46 + stirY * 0.5); ctx.stroke();
+        ctx.save();
+        ctx.translate(38 + stirX, -48 + stirY);
+        ctx.rotate(Math.sin(doll.actionPhase) * 0.35);
+        drawToolIcon('ladle', 0, 0, 1.5);
+        ctx.restore();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(-24, -32, 8, 0, Math.PI * 2);
+        ctx.arc(35 + stirX * 0.6, -48 + stirY * 0.5, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (doll.heldTool === 'knife') {
+        // 包丁を上下にトントン動かして野菜を切る動作！
+        const chopY = Math.abs(Math.sin(doll.actionPhase)) * -18;
+        const chopRot = Math.sin(doll.actionPhase) * 0.45;
+        ctx.save();
+        ctx.translate(34, -34 + chopY);
+        ctx.rotate(chopRot + 0.5);
+        drawToolIcon('knife', 0, 0, 1.45);
+        ctx.restore();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(-22, -32, 8, 0, Math.PI * 2);
+        ctx.arc(30, -34 + chopY, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (doll.heldTool === 'watering') {
+        // 大きな赤いじょうろを傾けてお水をジャーッとかける動作！
+        const tilt = isWorkingHere ? (0.48 + Math.sin(doll.actionPhase) * 0.12) : 0.1;
+        ctx.save();
+        ctx.translate(38, -36);
+        ctx.rotate(tilt);
+        drawToolIcon('watering', 0, 0, 1.55);
+        ctx.restore();
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(22, -42, 8, 0, Math.PI * 2);
+        ctx.arc(34, -30, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // スコップ・ごちそう皿運搬など
+        const swing = Math.sin(doll.actionPhase) * 0.35;
+        ctx.fillStyle = '#ffe0b2';
+        ctx.beginPath();
+        ctx.arc(-24, -32, 8, 0, Math.PI * 2);
+        ctx.arc(28, -34, 8, 0, Math.PI * 2);
+        ctx.fill();
+        if (doll.heldTool && doll.heldTool !== 'none') {
+          ctx.save();
+          ctx.translate(36, -36);
+          ctx.rotate(swing);
+          drawToolIcon(doll.heldTool, 0, 0, 1.45);
+          ctx.restore();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 触られた時の特大吹き出し (困り顔＋赤い×印)
+    if (doll.emoteBubble > 0) {
+      const sc = Math.min(1, doll.emoteBubble * 2.4);
+      ctx.save();
+      ctx.translate(0, -190);
+      ctx.scale(sc, sc);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#e53935';
+      ctx.lineWidth = 5;
+      roundRect(-62, -40, 124, 70, 22);
+      ctx.fill(); ctx.stroke();
+
+      ctx.fillStyle = '#ffe0b2';
+      ctx.beginPath(); ctx.arc(-24, -5, 20, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#3e2723'; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-34, -14); ctx.lineTo(-26, -10);
+      ctx.moveTo(-14, -14); ctx.lineTo(-22, -10);
+      ctx.moveTo(-30, 6);   ctx.quadraticCurveTo(-24, 0, -18, 6);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#e53935';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.moveTo(12, -22); ctx.lineTo(42, 10);
+      ctx.moveTo(42, -22); ctx.lineTo(12, 10);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // 街灯・蝶々・夜のあたたかい灯り・未開放区画のふんわり雲
+  function drawAtmosphereAndZones() {
+    // 飾り17: 大きなガーデン街灯ランプ
+    const lx = 1218, ly = 635;
+    ctx.strokeStyle = '#37474f'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.moveTo(lx, ly + 58); ctx.lineTo(lx, ly - 48); ctx.stroke();
+    ctx.fillStyle = state.stage >= 2 ? '#fff176' : '#e0f7fa';
+    ctx.beginPath(); ctx.arc(lx, ly - 56, 18, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#37474f'; ctx.lineWidth = 3.5;
+    ctx.stroke();
+
+    // 飾り18: 舞う大きな蝶々(昼間) / 光る蛍(夜)
+    for (let i = 0; i < 4; i++) {
+      const bx = 960 + Math.sin(state.clock * 1.3 + i * 1.9) * 165;
+      const by = 450 + Math.cos(state.clock * 1.6 + i * 1.7) * 175;
+      if (state.stage === 3) {
+        const glow = 0.4 + 0.6 * Math.abs(Math.sin(state.clock * 4 + i));
+        ctx.fillStyle = `rgba(255, 245, 130, ${glow})`;
+        ctx.beginPath(); ctx.arc(bx, by, 7, 0, Math.PI * 2); ctx.fill();
+      } else {
+        const wing = Math.abs(Math.sin(state.clock * 14 + i)) * 11;
+        ctx.fillStyle = i === 0 ? '#fff176' : (i === 1 ? '#f48fb1' : '#81d4fa');
+        ctx.beginPath();
+        ctx.ellipse(bx - 6, by, wing + 3, 8, -0.3, 0, Math.PI * 2);
+        ctx.ellipse(bx + 6, by, wing + 3, 8, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 夜のあたたかい照明エフェクト
+    if (state.stage === 3 || state.dayProgress > 0.68) {
+      const nightA = state.stage === 3 ? 0.24 : ((state.dayProgress - 0.68) / 0.07) * 0.24;
+      ctx.save();
+      roundRect(14, 72, 1252, 874, 18);
+      ctx.clip();
+      ctx.fillStyle = `rgba(20, 28, 68, ${nightA})`;
+      ctx.fillRect(14, 72, 1252, 874);
+
+      const lights = [
+        { x: 390,  y: 185, r: 240 },
+        { x: 205,  y: 340, r: 190 },
+        { x: 635,  y: 620, r: 210 },
+        { x: 1218, y: 590, r: 195 }
+      ];
+      for (const l of lights) {
+        const g = ctx.createRadialGradient(l.x, l.y, 12, l.x, l.y, l.r);
+        g.addColorStop(0, 'rgba(255, 236, 150, 0.36)');
+        g.addColorStop(1, 'rgba(255, 236, 150, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(l.x, l.y, l.r, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 未開放区画のふんわり雲ベール & 解放・完成フラッシュ
+    for (const z of ZONES) {
+      if (!z.unlocked) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(72, 68, 92, 0.34)';
+        roundRect(z.x, z.y, z.w, z.h, 20);
+        ctx.fill();
+        const cx = z.x + z.w / 2;
+        const cy = z.y + z.h / 2;
+        ctx.fillStyle = 'rgba(255,255,255,0.78)';
+        ctx.beginPath();
+        ctx.arc(cx - 20, cy, 19, 0, Math.PI * 2);
+        ctx.arc(cx + 2, cy - 8, 24, 0, Math.PI * 2);
+        ctx.arc(cx + 26, cy, 18, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#8bc34a';
+        ctx.beginPath();
+        ctx.ellipse(cx - 6, cy - 3, 8, 4.5, -0.5, 0, Math.PI * 2);
+        ctx.ellipse(cx + 6, cy - 3, 8, 4.5, 0.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      } else if (z.flash > 0) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(255, 241, 118, ${z.flash})`;
+        ctx.lineWidth = 10 * z.flash;
+        roundRect(z.x + 5, z.y + 5, z.w - 10, z.h - 10, 20);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // 大きなほこり玉・パーティクル・場面内に大きく出るハートと×印の描画
+  function drawDustParticlesAndScenePopups() {
+    for (const d of state.dustPuffs) {
+      const bob = Math.sin(state.clock * 4 + d.phase) * 3;
+      const r = 18 + d.hp * 12;
+      ctx.fillStyle = 'rgba(232, 226, 218, 0.92)';
+      ctx.beginPath();
+      ctx.arc(d.x, d.y + bob, r * 0.75, 0, Math.PI * 2);
+      ctx.arc(d.x - 12, d.y + 5 + bob, r * 0.58, 0, Math.PI * 2);
+      ctx.arc(d.x + 12, d.y + 5 + bob, r * 0.58, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const p of state.particles) {
+      const t = p.life / p.maxLife;
+      const alpha = 1 - t;
+      if (p.kind === 'star') {
+        ctx.globalAlpha = alpha;
+        drawStar(p.x, p.y, p.size, p.size * 0.45, 5, p.color || '#ffd54f');
+        ctx.globalAlpha = 1;
+      } else if (p.kind === 'smoke' || p.kind === 'steam' || p.kind === 'dust') {
+        ctx.fillStyle = p.kind === 'smoke'
+          ? `rgba(225,225,232,${alpha * 0.58})`
+          : `rgba(255,255,255,${alpha * 0.76})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, (p.size || 9) * (1 + t * 0.55), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === 'water') {
+        ctx.fillStyle = `rgba(41, 182, 246, ${alpha})`;
+        ctx.beginPath(); ctx.ellipse(p.x, p.y, 4.5, 6.5, 0.3, 0, Math.PI * 2); ctx.fill();
+      } else if (p.kind === 'dreamHeart') {
+        drawHeartShape(p.x, p.y, 13 * (0.75 + t * 0.5), `rgba(255, 160, 192, ${alpha})`);
+      }
+    }
+
+    for (const r of state.ripples) {
+      ctx.strokeStyle = `rgba(229, 57, 53, ${r.alpha})`;
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    // 場面の中に大きく浮かび上がるハート・割れたハート・×印・はなまる！
+    for (const sp of state.scenePopups) {
+      const t = sp.life / sp.maxLife;
+      const alpha = t < 0.7 ? 1 : (1 - (t - 0.7) / 0.3);
+      const popScale = t < 0.18 ? (0.4 + (t / 0.18) * 0.8) : 1.15;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, alpha);
+      ctx.translate(sp.x, sp.y);
+      ctx.scale(popScale, popScale);
+
+      if (sp.kind === 'bigHeart') {
+        drawHeartShape(0, 0, 40, '#ff4081', '#ffffff');
+      } else if (sp.kind === 'brokenHeart') {
+        drawBrokenHeartShape(0, 0, 40, 5 + t * 18);
+      } else if (sp.kind === 'bigX') {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 18;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-26, -26); ctx.lineTo(26, 26);
+        ctx.moveTo(26, -26);  ctx.lineTo(-26, 26);
+        ctx.stroke();
+        ctx.strokeStyle = '#e53935';
+        ctx.lineWidth = 11;
+        ctx.stroke();
+      } else if (sp.kind === 'bigFlower') {
+        drawFlowerStamp(0, 0, 54);
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // コンパクトで中身がぎっしり詰まった上部バー＆場面端のミニ絵日記
+  // (大きな空っぽの右パネルを廃止し、部屋と庭を画面幅いっぱいに開放！)
+  // =========================================================
+  function drawCompactHUD() {
+    // 上部スリム木製ビーム (高さ58pxのみ)
+    ctx.fillStyle = '#5d4037';
+    roundRect(14, 8, 1252, 58, 14);
+    ctx.fill();
+
+    // 1. 左：見守りおめめアイコン + タイトル (x: 22..386)
+    ctx.fillStyle = '#fff3e0';
+    roundRect(22, 14, 364, 46, 10);
+    ctx.fill();
+
+    const ex = 48, ey = 37;
+    ctx.fillStyle = state.lastEyeShock > 0 ? '#ffcdd2' : '#c8e6c9';
+    ctx.beginPath(); ctx.arc(ex, ey, 18, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#4e342e'; ctx.lineWidth = 2.2;
+    ctx.beginPath(); ctx.ellipse(ex, ey, 13, 8.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    if (state.lastEyeShock > 0) {
+      ctx.strokeStyle = '#e53935'; ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(ex - 4, ey - 4); ctx.lineTo(ex + 4, ey + 4);
+      ctx.moveTo(ex + 4, ey - 4); ctx.lineTo(ex - 4, ey + 4);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#4e342e';
+      ctx.beginPath(); ctx.arc(ex, ey, 4.5, 0, Math.PI * 2); ctx.fill();
+    }
+
+    ctx.fillStyle = '#4e342e';
+    ctx.font = 'bold 17px "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('さわらない とき だけ はたらく ひと', 74, 38);
+
+    // 2. 中央：4段階の時間帯＆完成区画ゲージ (x: 396..796)
+    ctx.fillStyle = '#fff8e1';
+    roundRect(396, 14, 400, 46, 10);
+    ctx.fill();
+
+    // 4段階アイコン (朝掃除→昼料理→夕庭仕事→夜完成)
+    const stageBadges = [
+      { bg: '#b3e5fc', tool: 'broom' },
+      { bg: '#fff59d', tool: 'pot' },
+      { bg: '#ffccbc', tool: 'watering' },
+      { bg: '#d1c4e9', tool: 'moon' }
+    ];
+    // 時間進行バー
+    ctx.fillStyle = '#e0e0e0';
+    roundRect(410, 50, 212, 6, 3); ctx.fill();
+    const grad = ctx.createLinearGradient(410, 0, 622, 0);
+    grad.addColorStop(0, '#29b6f6');
+    grad.addColorStop(0.35, '#fdd835');
+    grad.addColorStop(0.7, '#ff7043');
+    grad.addColorStop(1, '#7e57c2');
+    ctx.fillStyle = grad;
+    roundRect(410, 50, Math.max(10, 212 * state.dayProgress), 6, 3); ctx.fill();
+
+    for (let s = 0; s < 4; s++) {
+      const sx = 432 + s * 55;
+      const sy = 31;
+      const active = state.stage === s;
+      ctx.fillStyle = stageBadges[s].bg;
+      ctx.beginPath(); ctx.arc(sx, sy, active ? 16 : 13, 0, Math.PI * 2); ctx.fill();
+      if (active) {
+        ctx.strokeStyle = '#ff6f00'; ctx.lineWidth = 2.8;
+        ctx.stroke();
+      }
+      if (s < 3) {
+        drawToolIcon(stageBadges[s].tool, sx, sy - 1, active ? 0.42 : 0.34);
+      } else {
+        ctx.fillStyle = '#5e35b1';
+        ctx.beginPath(); ctx.arc(sx, sy, 7.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = stageBadges[s].bg;
+        ctx.beginPath(); ctx.arc(sx + 3, sy - 2, 6, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    // 完成した部屋・庭の区画コレクション宝石 (10区画・完成すると金色の星になる)
+    for (let i = 0; i < ZONES.length; i++) {
+      const z = ZONES[i];
+      const col = i % 5;
+      const row = Math.floor(i / 5);
+      const zx = 656 + col * 28;
+      const zy = 26 + row * 21;
+      ctx.fillStyle = !z.unlocked ? '#d7ccc8' : (z.completed ? '#ffd54f' : '#aed581');
+      ctx.beginPath(); ctx.arc(zx, zy, 9, 0, Math.PI * 2); ctx.fill();
+      if (z.completed) {
+        drawStar(zx, zy, 6.5, 2.8, 5, '#e65100');
+      }
+    }
+
+    // 3. 右上：空っぽの大きな瓶をやめ、ハートがぎっしり大きく並ぶ「信頼のハート棚」 (x: 806..1258)
+    ctx.fillStyle = '#fff0f5';
+    roundRect(806, 14, 452, 46, 10);
+    ctx.fill();
+
+    const hColors = ['#ff4081', '#ff5252', '#ec407a', '#ff6e40'];
+    for (let i = 0; i < state.maxHearts; i++) {
+      const hx = 829 + i * 36.5;
+      const hy = 39 + Math.sin(state.clock * 3.2 + i) * 1.8;
+      if (i < state.trustHearts) {
+        const pulse = state.heartPulses[i] || 1;
+        drawHeartShape(hx, hy, 16.5 * pulse, hColors[i % hColors.length], '#ffffff');
+      } else {
+        // まだ溜まっていない枠も可愛い薄いハートシルエットで空虚に見えない
+        drawHeartShape(hx, hy, 13, 'rgba(244, 143, 177, 0.22)');
+      }
+    }
+
+    // 4. 場面の右上隅にピン留めされたコンパクトな「ミニ絵日記タグ」
+    // (普段は邪魔にならない小さなサイズで、直近の×印とはなまるが隙間なく大きく見える！)
+    const recentMarks = state.diaryMarks.slice(-6);
+    const cols = Math.min(3, Math.max(1, recentMarks.length));
+    const rows = Math.ceil(recentMarks.length / 3);
+    const miniW = 30 + cols * 44;
+    const miniH = 44 + rows * 42;
+    const miniX = 1254 - miniW;
+    const miniY = 82;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(93, 64, 55, 0.9)';
+    roundRect(miniX - 5, miniY - 5, miniW + 10, miniH + 10, 14);
+    ctx.fill();
+    ctx.fillStyle = '#fffdf7';
+    roundRect(miniX, miniY, miniW, miniH, 10);
+    ctx.fill();
+
+    // ミニ絵日記上部の小さな子の顔アイコン
+    const fx = miniX + miniW / 2;
+    const fy = miniY + 18;
+    ctx.fillStyle = '#ffe0b2';
+    ctx.beginPath(); ctx.arc(fx, fy, 12, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#4e342e'; ctx.lineWidth = 2;
+    if (doll.mode === 'SHOCKED') {
+      ctx.beginPath();
+      ctx.moveTo(fx - 6, fy - 4); ctx.lineTo(fx - 2, fy - 2);
+      ctx.moveTo(fx + 6, fy - 4); ctx.lineTo(fx + 2, fy - 2);
+      ctx.moveTo(fx - 4, fy + 5); ctx.quadraticCurveTo(fx, fy + 2, fx + 4, fy + 5);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#4e342e';
+      ctx.beginPath();
+      ctx.arc(fx - 4, fy - 2, 1.8, 0, Math.PI * 2);
+      ctx.arc(fx + 4, fy - 2, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath(); ctx.arc(fx, fy + 2, 4, 0.1 * Math.PI, 0.9 * Math.PI); ctx.stroke();
+    }
+
+    // ミニ絵日記の中にぎっしり大きく描かれる×印とはなまる
+    for (let i = 0; i < recentMarks.length; i++) {
+      const m = recentMarks[i];
+      const c = i % 3;
+      const r = Math.floor(i / 3);
+      const mx = miniX + 36 + c * 44;
+      const my = miniY + 54 + r * 42;
+      if (m.type === 'x') {
+        ctx.strokeStyle = '#e53935';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(mx - 13, my - 13); ctx.lineTo(mx + 13, my + 13);
+        ctx.moveTo(mx + 13, my - 13); ctx.lineTo(mx - 13, my + 13);
+        ctx.stroke();
+      } else {
+        drawFlowerStamp(mx, my, 16);
+      }
+    }
+    ctx.restore();
+
+    // 5. 触ってしまった瞬間だけ場面の中に大きく開く「絵日記×印クレヨン演出」！
+    if (state.bigDiaryPopup > 0) {
+      const popA = Math.min(1, state.bigDiaryPopup * 2.5);
+      const bx = 940, by = 110, bw = 290, bh = 235;
+      ctx.save();
+      ctx.globalAlpha = popA;
+      ctx.fillStyle = '#6d4c41';
+      roundRect(bx - 8, by - 8, bw + 16, bh + 16, 18);
+      ctx.fill();
+      ctx.fillStyle = '#fffdf7';
+      roundRect(bx, by, bw, bh, 12);
+      ctx.fill();
+
+      // 罫線
+      ctx.strokeStyle = '#ffe0b2'; ctx.lineWidth = 2;
+      for (let ly = by + 55; ly < by + bh - 20; ly += 42) {
+        ctx.beginPath(); ctx.moveTo(bx + 18, ly); ctx.lineTo(bx + bw - 18, ly); ctx.stroke();
+      }
+
+      // 特大の赤クレヨンで描かれる×印！
+      const cx = bx + bw / 2;
+      const cy = by + bh / 2 + 8;
+      const s1 = Math.min(1, state.activeXProgress * 2);
+      const s2 = Math.max(0, Math.min(1, state.activeXProgress * 2 - 1));
+      ctx.strokeStyle = '#e53935';
+      ctx.lineWidth = 18;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx - 64, cy - 64);
+      ctx.lineTo(cx - 64 + 128 * s1, cy - 64 + 128 * s1);
+      ctx.stroke();
+      if (s2 > 0) {
+        ctx.beginPath();
+        ctx.moveTo(cx + 64, cy - 64);
+        ctx.lineTo(cx + 64 - 128 * s2, cy - 64 + 128 * s2);
+        ctx.stroke();
+      }
+
+      // 動いている赤クレヨン
+      const tipX = s2 > 0 ? (cx + 64 - 128 * s2) : (cx - 64 + 128 * s1);
+      const tipY = s2 > 0 ? (cy - 64 + 128 * s2) : (cy - 64 + 128 * s1);
+      ctx.translate(tipX, tipY);
+      ctx.rotate(-0.6);
+      ctx.fillStyle = '#ef5350';
+      roundRect(0, -10, 54, 20, 5); ctx.fill();
+      ctx.fillStyle = '#b71c1c';
+      ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(-18, 0); ctx.lineTo(0, 10); ctx.closePath(); ctx.fill();
+      ctx.restore();
+    }
+
+    // 6. 段階が切り替わった瞬間の大きな絵メダル演出 (文字なし・絵だけで段階移行が分かる)
+    if (state.stageBanner > 0) {
+      const a = Math.min(1, state.stageBanner * 2);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(640, 148);
+      const sc = 0.85 + Math.sin((1 - state.stageBanner) * Math.PI) * 0.2;
+      ctx.scale(sc, sc);
+      const bgs = ['#b3e5fc', '#fff59d', '#ffccbc', '#d1c4e9'];
+      ctx.fillStyle = bgs[state.stage];
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 6;
+      ctx.beginPath(); ctx.arc(0, 0, 44, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (state.stage === 0) drawToolIcon('broom', 0, -4, 1.1);
+      else if (state.stage === 1) drawToolIcon('pot', 0, 2, 1.25);
+      else if (state.stage === 2) drawToolIcon('watering', -4, 2, 1.15);
+      else {
+        ctx.fillStyle = '#5e35b1';
+        ctx.beginPath(); ctx.arc(0, 0, 22, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = bgs[3];
+        ctx.beginPath(); ctx.arc(9, -6, 18, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 全体レンダリング (Yソートで奥行きのある広い部屋と庭を描画)
+  // =========================================================
+  function render() {
+    ctx.fillStyle = '#3b2a20';
+    ctx.fillRect(0, 0, W, H);
+
+    // 1. 広い空・壁・床・完成区画の床ツヤ・芝生・花壇
+    drawSkyAndBackdrop();
+
+    // 2. 窓・振り子時計・ラグ・柵・小道・掃除済みの床キラキラ星
+    drawBackgroundDecorations();
+
+    // 3. Y座標順ソート描画 (大きな家具14個 + 大きな植物22個 + 大きな倒れる物24個 + 2倍以上の大きな人形の子1人)
+    const renderList = [];
+    for (const f of FURNITURE) {
+      renderList.push({ y: f.y, kind: 'furniture', obj: f });
+    }
+    for (const p of plants) {
+      renderList.push({ y: p.y, kind: 'plant', obj: p });
+    }
+    for (const it of toppleItems) {
+      renderList.push({ y: it.y, kind: 'topple', obj: it });
+    }
+    renderList.push({ y: doll.y + 6, kind: 'doll', obj: doll });
+
+    renderList.sort((a, b) => a.y - b.y);
+
+    for (const entry of renderList) {
+      if (entry.kind === 'furniture') drawFurnitureItem(entry.obj);
+      else if (entry.kind === 'plant') drawPlant(entry.obj);
+      else if (entry.kind === 'topple') drawToppleItem(entry.obj);
+      else if (entry.kind === 'doll') drawDoll();
+    }
+
+    // 4. 街灯・蝶々/蛍・夜のあたたかい灯り・未開放区画の雲
+    drawAtmosphereAndZones();
+
+    // 5. ほこり・煙・湯気・水シャワー・場面内の特大ハート＆×印ポップアップ
+    drawDustParticlesAndScenePopups();
+
+    // 場面全体の木製フレーム縁取り
+    ctx.strokeStyle = '#5d4037';
+    ctx.lineWidth = 6;
+    roundRect(14, 72, 1252, 874, 18);
+    ctx.stroke();
+
+    // 6. 上部スリムバー＆右上隅のコンパクト絵日記
+    drawCompactHUD();
+  }
+
+  // =========================================================
+  // メインループ起動
+  // =========================================================
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
