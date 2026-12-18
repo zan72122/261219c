@@ -1,0 +1,2495 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>ごめんなさい の かいけん</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #d9eadf;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    cursor: grab;
+  }
+  canvas:active {
+    cursor: grabbing;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // Logical coordinate space tuned for iPad Pro 2020 Landscape (1194x834 / 1366x1024)
+  const W = 1200;
+  const H = 820;
+  let viewW = W;
+  let viewH = H;
+  let viewScale = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cw = window.innerWidth;
+    const ch = window.innerHeight;
+    canvas.width = Math.floor(cw * dpr);
+    canvas.height = Math.floor(ch * dpr);
+    viewScale = Math.min(cw / W, ch / H);
+    offsetX = (cw - W * viewScale) * 0.5;
+    offsetY = (ch - H * viewScale) * 0.5;
+    viewW = cw / viewScale;
+    viewH = ch / viewScale;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // =========================================================================
+  // Procedural WebAudio Sound Effects (Zero External Dependencies)
+  // =========================================================================
+  let audioCtx = null;
+  function unlockAudio() {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    } catch (e) {}
+  }
+
+  function playTone(freq, endFreq, dur, type, vol, delay = 0) {
+    if (!audioCtx) return;
+    try {
+      const t0 = audioCtx.currentTime + delay;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type || 'sine';
+      osc.frequency.setValueAtTime(Math.max(20, freq), t0);
+      if (endFreq && endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    } catch (e) {}
+  }
+
+  const SFX = {
+    flash(gentle) {
+      if (gentle > 0.55) {
+        playTone(760, 1140, 0.12, 'sine', 0.065);
+      } else {
+        playTone(1650, 480, 0.075, 'triangle', 0.095);
+        playTone(2400, 1000, 0.045, 'square', 0.03, 0.01);
+      }
+    },
+    bouquet() {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((n, i) => playTone(n, n * 1.03, 0.24, 'sine', 0.11, i * 0.055));
+    },
+    bonk(bumpCount) {
+      const pitchBoost = Math.min(1.5, 1 + bumpCount * 0.05);
+      playTone(170, 52, 0.24, 'triangle', 0.24);
+      playTone(290, 680 * pitchBoost, 0.24, 'sine', 0.15, 0.04);
+      playTone(920, 1420, 0.18, 'sine', 0.09, 0.11);
+    },
+    tear() {
+      playTone(620 + Math.random() * 260, 1320, 0.11, 'sine', 0.055);
+    },
+    honest() {
+      playTone(440, 587, 0.11, 'triangle', 0.1, 0);
+      playTone(340, 180, 0.26, 'sawtooth', 0.09, 0.12);
+    },
+    pop() {
+      playTone(480, 860, 0.09, 'sine', 0.085);
+    },
+    stageUp() {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((n, i) => playTone(n, n, 0.3, 'triangle', 0.12, i * 0.07));
+    }
+  };
+
+  // =========================================================================
+  // Game State (4 Stages in 1-2 Minutes + 2 Large Visual Accumulations)
+  // =========================================================================
+  const FLOWER_COLORS = [
+    '#ff5d8f', '#ff8fab', '#ffd166', '#ff9f1c',
+    '#a882dd', '#4cc9f0', '#ff758f', '#70e000', '#ffb3c6'
+  ];
+  const WRAP_COLORS = ['#ffe5ec', '#fff1c1', '#dcf7f3', '#f3e8ff', '#ffd8be'];
+
+  const state = {
+    time: 0,
+    stage: 1,                // 1:静かな始まり -> 2:ざわつき -> 3:花束が届く -> 4:花とドングリのフィナーレ
+    progressPoints: 0,
+    stagePulse: 0,
+    bowCount: 0,
+    hasInteracted: false,
+
+    // Forest Bear Protagonist
+    bearX: 600,
+    bearPivotY: 452,
+    bowAngle: 0,             // 0 (upright) .. 0.22-0.62 (shallow) .. 0.63-1.22 (sweet spot) .. 1.24-1.48 (table bonk!)
+    targetBowAngle: 0,
+    bowVel: 0,
+    isDragging: false,
+    dragStartY: 0,
+    dragStartX: 0,
+    dragStartAngle: 0,
+
+    shallowChainCooldown: 0,
+    shallowTriggeredThisBow: false,
+    sweetHoldTimer: 0,
+    sweetWaveCooldown: 0,
+    sweetRewardedThisBow: false,
+    bonkArmed: true,
+    bonkFlashTimer: 0,
+    honestShockTimer: 0,
+    tableShake: 0,
+
+    // Comical Fukuwarai Face Parts
+    fakeTearsOn: true,
+    fukuBrowType: 0,
+    fukuMouthType: 0,
+    fukuShiftX: 0,
+    fukuShiftY: 0,
+    blinkTimer: 1.8,
+    earTwitch: 0,
+
+    // Accumulations
+    bouquets: [],            // (A) 許しの花束の山（左右のステージ端に大きく積み上がる）
+    flyingBouquets: [],
+    bumps: [],               // (B) 頭のたんこぶタワー（星と一緒に大きく積み上がる）
+    bumpSway: 0,
+    bumpSwayVel: 0,
+
+    // Effects & Particles
+    flashes: [],
+    impactBursts: [],
+    tears: [],
+    petals: [],
+    confetti: [],
+    shockDrops: []
+  };
+
+  function makeFlowerCluster(count) {
+    const list = [];
+    for (let i = 0; i < count; i++) {
+      const a = (i === 0) ? 0 : ((i - 1) / (count - 1)) * Math.PI * 2 + Math.random() * 0.35;
+      const dist = (i === 0) ? 0 : 17 + (i % 2) * 5;
+      list.push({
+        ox: Math.cos(a) * dist,
+        oy: Math.sin(a) * dist * 0.72 - 14,
+        r: 10.5 + (i % 3) * 1.8,
+        color: FLOWER_COLORS[(i + Math.floor(Math.random() * FLOWER_COLORS.length)) % FLOWER_COLORS.length]
+      });
+    }
+    return list;
+  }
+
+  // =========================================================================
+  // Required Scene Quantities:
+  // - Starter Flowers: 4 bouquets * 6 blossoms = 24 flowers (>= 20 from start, grows to 100+)
+  // - Background & Furniture: 22 items (>= 15)
+  // - Collapsed Acorns: 40 acorns (>= 30)
+  // - Microphones: 10 colorful mics (>= 8)
+  // - Reporters: 14 forest animals (>= 12), 100% visible inside screen!
+  // - Cameras: 12 chain-flashing cameras (>= 10)
+  // =========================================================================
+  const starterBouquets = [
+    { x: 96,  y: 446, scale: 0.96, tilt: -0.16, wrap: '#ffe5ec', flowers: makeFlowerCluster(6) },
+    { x: 148, y: 450, scale: 0.92, tilt: 0.14,  wrap: '#fff1c1', flowers: makeFlowerCluster(6) },
+    { x: 1052, y: 450, scale: 0.92, tilt: -0.14, wrap: '#dcf7f3', flowers: makeFlowerCluster(6) },
+    { x: 1104, y: 446, scale: 0.96, tilt: 0.16,  wrap: '#f3e8ff', flowers: makeFlowerCluster(6) }
+  ];
+
+  const wallFrames = [
+    { x: 235, y: 158, w: 92, h: 106, type: 'acorn', tilt: -0.03 },
+    { x: 430, y: 148, w: 98, h: 110, type: 'tree',  tilt: 0.02 },
+    { x: 770, y: 148, w: 98, h: 110, type: 'honey', tilt: 0.03 }
+  ];
+
+  const spotlights = [
+    { x: 190, y: 38, angle: 0.30 },
+    { x: 455, y: 34, angle: 0.12 },
+    { x: 745, y: 34, angle: -0.12 },
+    { x: 1010, y: 38, angle: -0.30 }
+  ];
+
+  const garlands = [
+    { x1: 42,  y1: 54, x2: 330, y2: 68, sag: 38 },
+    { x1: 330, y1: 68, x2: 600, y2: 58, sag: 34 },
+    { x1: 600, y1: 58, x2: 870, y2: 68, sag: 34 },
+    { x1: 870, y1: 68, x2: 1158, y2: 54, sag: 38 }
+  ];
+
+  const waterCup = { x: 776, y: 468, wobble: 0 };
+
+  // 40 Spilled & Rolling Acorns
+  const acorns = [];
+  for (let i = 0; i < 40; i++) {
+    const inBackMound = i < 22;
+    const bx = inBackMound
+      ? 860 + (Math.random() - 0.35) * 210
+      : 150 + Math.random() * 900;
+    const by = inBackMound
+      ? 355 + Math.random() * 95
+      : 525 + Math.random() * 42;
+    acorns.push({
+      x: bx,
+      y: by,
+      baseY: by,
+      vx: 0,
+      vy: 0,
+      r: 11.5 + (i % 4) * 2,
+      rot: (Math.random() - 0.5) * 2.2,
+      vRot: 0,
+      tone: i % 3,
+      layer: inBackMound ? 'back' : 'front'
+    });
+  }
+
+  // 10 Colorful Microphones on the Press Table
+  const MIC_COLORS = [
+    '#ef476f', '#ffd166', '#06d6a0', '#118ab2', '#ff8fab',
+    '#fb8500', '#9b5de5', '#00bbf9', '#8ac926', '#ff595e'
+  ];
+  const mics = [];
+  for (let i = 0; i < 10; i++) {
+    // Leave a clear central bonk landing spot around x=600 so the bear's head bonk is 100% unobstructed!
+    const sideOffset = i < 5 ? -36 : 36;
+    const mx = 358 + i * 54 + sideOffset * 0.45;
+    mics.push({
+      x: mx,
+      y: 484 + (i % 2) * 8,
+      stemH: 38 + (i % 3) * 6,
+      color: MIC_COLORS[i],
+      angle: (i - 4.5) * 0.045,
+      vAngle: 0
+    });
+  }
+
+  // 14 Animal Reporters & 12 Cameras — Positioned cleanly inside y=595..735 so NONE are clipped!
+  const SPECIES = [
+    'rabbit', 'fox', 'owl', 'frog', 'cat', 'dog', 'panda',
+    'koala', 'squirrel', 'hedgehog', 'duck', 'pig', 'mouse', 'raccoon'
+  ];
+  const FUR_COLORS = {
+    rabbit: '#fff0f3', fox: '#f48c42', owl: '#9c7a5b', frog: '#7ed957',
+    cat: '#ffd180', dog: '#d9a066', panda: '#f8f9fa', koala: '#adb5bd',
+    squirrel: '#e07a3c', hedgehog: '#b08968', duck: '#ffe066', pig: '#ffb3c6',
+    mouse: '#ced4da', raccoon: '#a89f91'
+  };
+
+  const reporters = [];
+  const cameras = [];
+
+  for (let i = 0; i < 14; i++) {
+    const row = i < 7 ? 0 : 1;
+    const col = i % 7;
+    const norm = (col - 3) / 3; // -1 .. +1 across the full hall width!
+    const rx = 600 + norm * (row === 0 ? 485 : 515) + (row === 1 ? (col % 2 === 0 ? -16 : 16) : 0);
+    const ry = (row === 0 ? 618 : 720) - Math.abs(norm) * 22;
+    const species = SPECIES[i];
+    const hasCamera = i < 12; // 12 cameras (>= 10)
+
+    reporters.push({
+      index: i,
+      x: rx,
+      y: ry,
+      row,
+      species,
+      color: FUR_COLORS[species],
+      earPhase: Math.random() * Math.PI * 2,
+      notePhase: Math.random() * Math.PI * 2,
+      blink: Math.random() * 3.5,
+      bob: 0,
+      shockTimer: 0,
+      happyBounce: 0,
+      cameraIndex: -1
+    });
+
+    if (hasCamera) {
+      cameras.push({
+        reporterIndex: i,
+        x: rx + (norm <= 0 ? 36 : -36),
+        y: ry - 14,
+        row,
+        flashTimer: 0,
+        jump: 0,
+        lastChainId: -1,
+        glintPhase: Math.random() * Math.PI * 2,
+        onTripod: i % 2 === 0
+      });
+    }
+  }
+
+  // Sort cameras left-to-right for unmistakable sweeping Domino Chain Flashes!
+  cameras.sort((a, b) => a.x - b.x);
+  cameras.forEach((cam, idx) => {
+    cam.sortedIndex = idx;
+    reporters[cam.reporterIndex].cameraIndex = idx;
+  });
+
+  // =========================================================================
+  // Chain-Reaction Flash System & Accumulation Mechanics
+  // =========================================================================
+  let chainCounter = 1;
+  const pendingFlashes = [];
+
+  function getGentleness() {
+    // More bouquets => gentler, smiling reporters & warm rosy-gold camera flashes!
+    return Math.min(1, state.bouquets.length / 7);
+  }
+
+  function triggerCameraChain(startIdx, maxSteps = 12, forceHarsh = false, stepDelay = 0.068) {
+    if (cameras.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(cameras.length - 1, startIdx));
+    const chainId = chainCounter++;
+    queueFlash(clampedIdx, chainId, maxSteps, 0, forceHarsh, stepDelay);
+  }
+
+  function queueFlash(camIdx, chainId, stepsLeft, delay, forceHarsh, stepDelay) {
+    if (camIdx < 0 || camIdx >= cameras.length) return;
+    pendingFlashes.push({
+      camIdx,
+      chainId,
+      stepsLeft,
+      timer: delay,
+      forceHarsh,
+      stepDelay
+    });
+  }
+
+  function fireCameraFlash(item) {
+    const cam = cameras[item.camIdx];
+    if (!cam || cam.lastChainId === item.chainId) return;
+    cam.lastChainId = item.chainId;
+    cam.flashTimer = 1.0;
+    cam.jump = 1.0;
+
+    const rep = reporters[cam.reporterIndex];
+    if (rep) rep.bob = 1.0;
+
+    const gentle = item.forceHarsh ? 0 : getGentleness();
+    SFX.flash(gentle);
+
+    // Big visible flash halo + directional flash beam toward the Bear!
+    const bearHead = getBearHeadPos();
+    state.flashes.push({
+      x: cam.x,
+      y: cam.y - 10,
+      tx: bearHead.x + (Math.random() - 0.5) * 70,
+      ty: bearHead.y + (Math.random() - 0.5) * 40,
+      r: 22,
+      maxR: item.forceHarsh ? 155 : (130 - gentle * 28),
+      alpha: 1.0,
+      gentle,
+      showBeam: true
+    });
+
+    // Domino chain propagation to left & right neighbor cameras!
+    if (item.stepsLeft > 0) {
+      if (item.camIdx - 1 >= 0 && cameras[item.camIdx - 1].lastChainId !== item.chainId) {
+        queueFlash(item.camIdx - 1, item.chainId, item.stepsLeft - 1, item.stepDelay, item.forceHarsh, item.stepDelay);
+      }
+      if (item.camIdx + 1 < cameras.length && cameras[item.camIdx + 1].lastChainId !== item.chainId) {
+        queueFlash(item.camIdx + 1, item.chainId, item.stepsLeft - 1, item.stepDelay, item.forceHarsh, item.stepDelay);
+      }
+    }
+  }
+
+  // =========================================================================
+  // Stage Progression (Reaches Finale Stage 4 in ~1 Minute of Play!)
+  // =========================================================================
+  function addProgress(pts) {
+    state.progressPoints += pts;
+    let nextStage = 1;
+    if (state.progressPoints >= 15) nextStage = 4;
+    else if (state.progressPoints >= 8) nextStage = 3;
+    else if (state.progressPoints >= 3) nextStage = 2;
+
+    if (nextStage > state.stage) {
+      state.stage = nextStage;
+      state.stagePulse = 1.0;
+      SFX.stageUp();
+      spawnPetals(600, 140, nextStage === 4 ? 40 : 20);
+
+      if (nextStage === 4 && state.confetti.length === 0) {
+        for (let i = 0; i < 48; i++) {
+          state.confetti.push({
+            x: Math.random() * W,
+            y: -20 - Math.random() * 300,
+            vy: 70 + Math.random() * 80,
+            rot: Math.random() * Math.PI * 2,
+            color: FLOWER_COLORS[i % FLOWER_COLORS.length],
+            size: 9 + (i % 4) * 3
+          });
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // Core Reactions: Honest Confession / Shallow Flash Chain / Bouquet Mountain / Table Bonk!
+  // =========================================================================
+  const honestBubble = { x: 375, y: 225, r: 54, pulse: 0 };
+  const tearBubble   = { x: 825, y: 225, r: 52, pulse: 0 };
+
+  function triggerHonestConfession() {
+    state.hasInteracted = true;
+    state.honestShockTimer = 1.65;
+    state.targetBowAngle = 0;
+    state.bowAngle = -0.08;
+    SFX.honest();
+
+    reporters.forEach(r => {
+      r.shockTimer = 1.65;
+      r.bob = 1.25;
+    });
+    // Harsh all-camera flash storm!
+    triggerCameraChain(0, 12, true, 0.045);
+    triggerCameraChain(11, 12, true, 0.045);
+    addProgress(1.5);
+
+    for (let i = 0; i < 10; i++) {
+      state.shockDrops.push({
+        x: state.bearX + (Math.random() - 0.5) * 190,
+        y: 230 + (Math.random() - 0.5) * 70,
+        vx: (Math.random() - 0.5) * 240,
+        vy: -130 - Math.random() * 120,
+        life: 1.0
+      });
+    }
+  }
+
+  function triggerShallowFlashWave() {
+    state.bowCount++;
+    state.shallowChainCooldown = 0.75;
+    // Sweep across ALL 12 cameras from one side to the other so the chain is super clear!
+    const startCam = state.bowCount % 2 === 0 ? 0 : cameras.length - 1;
+    triggerCameraChain(startCam, 12, false, 0.062);
+    addProgress(1.6);
+  }
+
+  function spawnForgivenessBouquets(count) {
+    SFX.bouquet();
+    state.bowCount++;
+    addProgress(2.6);
+
+    for (let k = 0; k < count; k++) {
+      const totalIdx = state.bouquets.length + state.flyingBouquets.length;
+      const toLeftMountain = totalIdx % 2 === 0;
+      const pileIdx = Math.floor(totalIdx / 2);
+
+      // Pyramid stacking geometry on Left (x=65..255) and Right (x=945..1135) stage wings!
+      const row = Math.floor(pileIdx / 3);
+      const col = pileIdx % 3;
+      const pyramidSpread = Math.max(28, 56 - row * 3);
+      const baseCenterX = toLeftMountain ? 156 : 1044;
+      const targetX = baseCenterX + (col - 1) * pyramidSpread + ((row % 2) * 14 - 7);
+      const targetY = Math.max(150, 442 - row * 34 - (col === 1 ? 10 : 0));
+
+      const startX = toLeftMountain ? 180 + Math.random() * 240 : 780 + Math.random() * 240;
+      const startY = 640;
+
+      state.flyingBouquets.push({
+        sx: startX,
+        sy: startY,
+        tx: targetX,
+        ty: targetY,
+        t: 0,
+        dur: 0.55 + k * 0.12,
+        tilt: (Math.random() - 0.5) * 0.48,
+        scale: 1.15 + (pileIdx % 3) * 0.08,
+        wrap: WRAP_COLORS[totalIdx % WRAP_COLORS.length],
+        flowers: makeFlowerCluster(7)
+      });
+    }
+
+    const head = getBearHeadPos();
+    spawnPetals(head.x, head.y - 20, 18);
+    reporters.forEach(r => { r.happyBounce = 1.0; });
+  }
+
+  function triggerTableBonk() {
+    state.bonkArmed = false;
+    state.bonkFlashTimer = 0.55;
+    state.bowCount++;
+    state.tableShake = 1.0;
+    waterCup.wobble = 1.3;
+
+    // Add a large glossy cartoon pink bump ("たんこぶ") + orbiting yellow star!
+    const idx = state.bumps.length;
+    state.bumps.push({
+      scale: 0.15,
+      targetScale: Math.max(0.68, 1.12 - idx * 0.03),
+      starPhase: Math.random() * Math.PI * 2,
+      tilt: (Math.random() - 0.5) * 0.24
+    });
+    state.bumpSwayVel += (Math.random() > 0.5 ? 1 : -1) * 7.5;
+
+    SFX.bonk(state.bumps.length);
+    addProgress(2.6);
+
+    // Big comic impact burst right where the forehead slams the table!
+    const head = getBearHeadPos();
+    const hitX = head.x;
+    const hitY = 468;
+    state.impactBursts.push({
+      x: hitX,
+      y: hitY,
+      r: 18,
+      maxR: 118,
+      life: 1.0
+    });
+
+    // Accumulation Mechanic: More head bumps => MORE and MUCH BIGGER tears fly across the hall!
+    const tearCount = 12 + state.bumps.length * 4;
+    const tearSizeMult = 1.25 + Math.min(2.4, state.bumps.length * 0.26);
+    spawnTears(hitX, hitY - 16, tearCount, tearSizeMult);
+
+    // Whip all 10 microphones & hop the 40 spilled acorns!
+    mics.forEach((m, i) => {
+      const dir = m.x < hitX ? -1 : 1;
+      m.vAngle += dir * (11 + (i % 3) * 3);
+    });
+    acorns.forEach(a => {
+      if (Math.random() < 0.78) {
+        a.vy = -125 - Math.random() * 165;
+        a.vx = (Math.random() - 0.5) * 210;
+        a.vRot = (Math.random() - 0.5) * 12;
+      }
+    });
+
+    // Surprised camera chain ripple from center outward!
+    triggerCameraChain(Math.floor(cameras.length / 2), 6, false, 0.06);
+  }
+
+  function spawnTears(ox, oy, count, sizeMult) {
+    SFX.tear();
+    for (let i = 0; i < count; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const spd = 250 + Math.random() * 360;
+      const spread = 0.26 + Math.random() * 0.72;
+      const ang = -Math.PI * 0.5 + side * spread;
+      state.tears.push({
+        x: ox + side * 34,
+        y: oy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 95,
+        r: (8.5 + Math.random() * 5.5) * sizeMult,
+        life: 1.7
+      });
+    }
+  }
+
+  function spawnPetals(x, y, count) {
+    for (let i = 0; i < count; i++) {
+      state.petals.push({
+        x: x + (Math.random() - 0.5) * 150,
+        y: y + (Math.random() - 0.5) * 80,
+        vx: (Math.random() - 0.5) * 150,
+        vy: -75 - Math.random() * 125,
+        r: 8 + Math.random() * 6,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 5,
+        color: FLOWER_COLORS[Math.floor(Math.random() * FLOWER_COLORS.length)],
+        life: 2.8
+      });
+    }
+  }
+
+  // =========================================================================
+  // Bear Kinematics Helper (Big Clear Whole-Body Bowing!)
+  // =========================================================================
+  function getBearPose(ang = state.bowAngle) {
+    //ang: 0 (upright) -> 1.48 (forehead slams onto table at y=468!)
+    const t = Math.max(-0.1, Math.min(1, ang / 1.42));
+    // Whole upper body leans sideways-forward clearly AND dips down onto the table!
+    const bodyTilt = t * 0.58; // Clear visible 33-degree body lean + forward foreshortening!
+    const torsoDrop = Math.pow(Math.max(0, t), 1.15) * 105;
+    const headDrop = Math.pow(Math.max(0, t), 1.2) * 214;
+    const headShiftX = Math.sin(Math.max(0, t) * Math.PI * 0.85) * 34;
+
+    return {
+      t,
+      bodyTilt,
+      torsoX: state.bearX + headShiftX * 0.45,
+      torsoY: 365 + torsoDrop * 0.72,
+      headX: state.bearX + headShiftX,
+      headY: 250 + headDrop
+    };
+  }
+
+  function getBearHeadPos() {
+    const pose = getBearPose();
+    return { x: pose.headX, y: pose.headY };
+  }
+
+  // =========================================================================
+  // Touch / Pointer Input (Generous Hitboxes, Tap & Drag Only)
+  // =========================================================================
+  function toLogical(clientX, clientY) {
+    return {
+      x: (clientX - offsetX) / viewScale,
+      y: (clientY - offsetY) / viewScale
+    };
+  }
+
+  let activePointerId = null;
+
+  function onPointerDown(clientX, clientY, pid) {
+    unlockAudio();
+    const p = toLogical(clientX, clientY);
+
+    // 1. Honest Confession Thought Bubble (Left)
+    if (Math.hypot(p.x - honestBubble.x, p.y - honestBubble.y) <= honestBubble.r + 18) {
+      honestBubble.pulse = 1.0;
+      triggerHonestConfession();
+      return;
+    }
+
+    // 2. Pretend Tear & Fukuwarai Toggle Bubble (Right)
+    if (Math.hypot(p.x - tearBubble.x, p.y - tearBubble.y) <= tearBubble.r + 18) {
+      tearBubble.pulse = 1.0;
+      state.fakeTearsOn = !state.fakeTearsOn;
+      state.fukuBrowType = (state.fukuBrowType + 1) % 3;
+      state.fukuMouthType = (state.fukuMouthType + 1) % 3;
+      SFX.pop();
+      if (state.fakeTearsOn) {
+        const head = getBearHeadPos();
+        spawnTears(head.x, head.y, 8, 1.15);
+      }
+      return;
+    }
+
+    // 3. Bear Head / Body Drag Zone (Extra large forgiving zone so every downward drag bows the Bear!)
+    const head = getBearHeadPos();
+    const inBearZone = (p.x > 395 && p.x < 815 && p.y > 95 && p.y < 525)
+                    || Math.hypot(p.x - head.x, p.y - head.y) < 165;
+    if (inBearZone) {
+      state.hasInteracted = true;
+      state.isDragging = true;
+      activePointerId = pid;
+      state.dragStartY = p.y;
+      state.dragStartX = p.x;
+      state.dragStartAngle = state.bowAngle;
+      state.shallowTriggeredThisBow = false;
+      state.sweetRewardedThisBow = false;
+      state.sweetHoldTimer = 0;
+      state.bonkArmed = state.bowAngle < 1.12;
+      return;
+    }
+
+    // 4. Direct Taps on Cameras, Reporters, Microphones, Bouquet Mountains, or Acorns
+    for (let i = 0; i < cameras.length; i++) {
+      const c = cameras[i];
+      if (Math.hypot(p.x - c.x, p.y - c.y) < 52) {
+        state.hasInteracted = true;
+        triggerCameraChain(i, 12, false, 0.062);
+        return;
+      }
+    }
+    for (let i = 0; i < reporters.length; i++) {
+      const r = reporters[i];
+      if (Math.hypot(p.x - r.x, p.y - r.y) < 54) {
+        r.happyBounce = 1.0;
+        SFX.pop();
+        if (r.cameraIndex >= 0) triggerCameraChain(r.cameraIndex, 8, false, 0.065);
+        return;
+      }
+    }
+    for (let i = 0; i < mics.length; i++) {
+      const m = mics[i];
+      if (Math.hypot(p.x - m.x, p.y - (m.y - m.stemH)) < 40) {
+        m.vAngle = (Math.random() > 0.5 ? 1 : -1) * 15;
+        SFX.pop();
+        return;
+      }
+    }
+    if (p.x < 300 || p.x > 900) {
+      spawnPetals(p.x, p.y, 16);
+      SFX.pop();
+    }
+    let hitAcorn = false;
+    acorns.forEach(a => {
+      if (Math.hypot(p.x - a.x, p.y - a.y) < 95) {
+        hitAcorn = true;
+        a.vy = -130 - Math.random() * 130;
+        a.vx = (a.x - p.x) * 2.4 + (Math.random() - 0.5) * 90;
+        a.vRot = (Math.random() - 0.5) * 10;
+      }
+    });
+    if (hitAcorn) SFX.pop();
+  }
+
+  function onPointerMove(clientX, clientY, pid) {
+    if (!state.isDragging || (activePointerId !== null && pid !== activePointerId)) return;
+    const p = toLogical(clientX, clientY);
+    const dy = p.y - state.dragStartY;
+    const dx = p.x - state.dragStartX;
+
+    // 145px downward pull reaches full 90-degree table slam! Easy & dramatic for 5-year-olds!
+    const nextAngle = Math.max(0, Math.min(1.48, state.dragStartAngle + dy / 145));
+    state.targetBowAngle = nextAngle;
+
+    // Subtle Fukuwarai facial sticker slide
+    state.fukuShiftX = Math.max(-14, Math.min(14, dx * 0.09));
+    state.fukuShiftY = Math.max(-8, Math.min(10, dy * 0.03));
+
+    // Re-arm table bonk whenever lifted slightly off the table!
+    if (nextAngle < 1.02) {
+      state.bonkArmed = true;
+    }
+  }
+
+  function onPointerUp(pid) {
+    if (!state.isDragging || (activePointerId !== null && pid !== activePointerId)) return;
+    state.isDragging = false;
+    activePointerId = null;
+
+    const ang = state.bowAngle;
+    const barelyMoved = Math.abs(ang - state.dragStartAngle) < 0.08 && ang < 0.16;
+
+    if (barelyMoved) {
+      // Quick tap on Bear's face -> playful Fukuwarai face shuffle + splash of fake tears!
+      state.fukuBrowType = (state.fukuBrowType + 1) % 3;
+      state.fukuMouthType = (state.fukuMouthType + 1) % 3;
+      state.fakeTearsOn = true;
+      SFX.pop();
+      const head = getBearHeadPos();
+      spawnTears(head.x, head.y, 6, 1.05);
+    } else if (ang >= 0.60 && ang < 1.24) {
+      // Released inside Sweet Spot -> guaranteed Forgiveness Bouquets!
+      if (!state.sweetRewardedThisBow) {
+        spawnForgivenessBouquets(state.fakeTearsOn ? 3 : 2);
+      }
+    } else if (ang >= 0.16 && ang < 0.60) {
+      // Released inside Shallow Bow -> guaranteed Full-Room Chain Flash Wave!
+      if (!state.shallowTriggeredThisBow || state.shallowChainCooldown <= 0) {
+        triggerShallowFlashWave();
+      }
+    }
+
+    state.targetBowAngle = 0;
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    canvas.setPointerCapture?.(e.pointerId);
+    onPointerDown(e.clientX, e.clientY, e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', e => {
+    e.preventDefault();
+    onPointerMove(e.clientX, e.clientY, e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointerup', e => {
+    e.preventDefault();
+    onPointerUp(e.pointerId);
+  }, { passive: false });
+
+  canvas.addEventListener('pointercancel', e => {
+    e.preventDefault();
+    onPointerUp(e.pointerId);
+  }, { passive: false });
+
+  // =========================================================================
+  // Continuous World Update Loop
+  // =========================================================================
+  let idleFlashTimer = 1.8;
+  let idleAcornTimer = 1.5;
+
+  function update(dt) {
+    state.time += dt;
+    if (state.stagePulse > 0) state.stagePulse = Math.max(0, state.stagePulse - dt * 1.5);
+    if (state.honestShockTimer > 0) state.honestShockTimer = Math.max(0, state.honestShockTimer - dt);
+    if (state.tableShake > 0) state.tableShake = Math.max(0, state.tableShake - dt * 3.4);
+    if (state.bonkFlashTimer > 0) state.bonkFlashTimer = Math.max(0, state.bonkFlashTimer - dt);
+    if (state.shallowChainCooldown > 0) state.shallowChainCooldown = Math.max(0, state.shallowChainCooldown - dt);
+    if (state.sweetWaveCooldown > 0) state.sweetWaveCooldown = Math.max(0, state.sweetWaveCooldown - dt);
+    if (honestBubble.pulse > 0) honestBubble.pulse = Math.max(0, honestBubble.pulse - dt * 3);
+    if (tearBubble.pulse > 0) tearBubble.pulse = Math.max(0, tearBubble.pulse - dt * 3);
+    if (waterCup.wobble > 0) waterCup.wobble = Math.max(0, waterCup.wobble - dt * 2.2);
+
+    // Bear Bowing & Real-Time Drag Feedback (fires reactions immediately even while holding!)
+    if (state.isDragging) {
+      const prev = state.bowAngle;
+      state.bowAngle += (state.targetBowAngle - state.bowAngle) * Math.min(1, dt * 22);
+      state.bowVel = (state.bowAngle - prev) / Math.max(0.001, dt);
+
+      const ang = state.bowAngle;
+
+      // 1) Shallow Bow Zone (0.20 .. 0.59): Trigger sweeping chain flash immediately while holding shallow!
+      if (ang >= 0.20 && ang < 0.60) {
+        if (!state.shallowTriggeredThisBow && state.shallowChainCooldown <= 0 && Math.abs(state.bowVel) < 2.2) {
+          state.shallowTriggeredThisBow = true;
+          triggerShallowFlashWave();
+        }
+      }
+
+      // 2) Sweet-Spot Pretend Apology Zone (0.60 .. 1.23): Petals dance & Bouquets fly in quickly!
+      if (ang >= 0.60 && ang < 1.23) {
+        state.sweetHoldTimer += dt;
+        const head = getBearHeadPos();
+        if (Math.random() < dt * 16) {
+          spawnPetals(head.x + (Math.random() - 0.5) * 110, head.y - 10, 1);
+        }
+        if (state.sweetHoldTimer >= 0.42 && state.sweetWaveCooldown <= 0) {
+          state.sweetRewardedThisBow = true;
+          state.sweetWaveCooldown = 0.95;
+          spawnForgivenessBouquets(state.fakeTearsOn ? 3 : 2);
+        }
+      } else {
+        state.sweetHoldTimer = Math.max(0, state.sweetHoldTimer - dt * 2.5);
+      }
+
+      // 3) Deep Bow Table Bonk Zone (>= 1.24): WHACK forehead onto table with stars, giant tears & bump!
+      if (ang >= 1.24 && state.bonkArmed) {
+        triggerTableBonk();
+      }
+    } else {
+      const diff = state.targetBowAngle - state.bowAngle;
+      state.bowVel += diff * 90 * dt;
+      state.bowVel *= Math.pow(0.05, dt);
+      state.bowAngle += state.bowVel * dt;
+      state.fukuShiftX *= Math.pow(0.08, dt);
+      state.fukuShiftY *= Math.pow(0.08, dt);
+    }
+
+    // Wobbling Head Bump Tower Physics
+    const targetSway = Math.sin(state.time * 3.4) * 0.06 - state.bowVel * 0.035;
+    state.bumpSwayVel += (targetSway - state.bumpSway) * 42 * dt;
+    state.bumpSwayVel *= Math.pow(0.07, dt);
+    state.bumpSway += state.bumpSwayVel * dt;
+
+    state.bumps.forEach(b => {
+      b.scale += (b.targetScale - b.scale) * Math.min(1, dt * 14);
+      b.starPhase += dt * 4.2;
+    });
+
+    // Bear Idle Blink & Ear Wiggle
+    state.blinkTimer -= dt;
+    if (state.blinkTimer < -0.14) state.blinkTimer = 2.2 + Math.random() * 2.4;
+    state.earTwitch = Math.sin(state.time * 4.5) * (Math.sin(state.time * 1.4) > 0.6 ? 0.24 : 0.05);
+
+    // Continuous Idle Camera Chain Flashes
+    idleFlashTimer -= dt;
+    if (idleFlashTimer <= 0) {
+      const rnd = Math.floor(Math.random() * cameras.length);
+      const chainLen = state.stage === 1 ? 2 : (state.stage === 2 ? 5 : 3);
+      triggerCameraChain(rnd, chainLen, false, 0.075);
+      idleFlashTimer = state.stage === 2 ? (1.2 + Math.random() * 1.2) : (2.1 + Math.random() * 1.9);
+    }
+
+    // Process Pending Domino Camera Flashes
+    for (let i = pendingFlashes.length - 1; i >= 0; i--) {
+      pendingFlashes[i].timer -= dt;
+      if (pendingFlashes[i].timer <= 0) {
+        const item = pendingFlashes.splice(i, 1)[0];
+        fireCameraFlash(item);
+      }
+    }
+
+    cameras.forEach(c => {
+      if (c.flashTimer > 0) c.flashTimer = Math.max(0, c.flashTimer - dt * 2.6);
+      if (c.jump > 0) c.jump = Math.max(0, c.jump - dt * 4.0);
+      c.glintPhase += dt * 2.6;
+    });
+
+    // Reporters Continuous Idle Scribbling, Ear Twitching & Blinking
+    reporters.forEach(r => {
+      r.earPhase += dt * (2.8 + (r.index % 3) * 0.6);
+      r.notePhase += dt * (5.4 + (r.index % 4) * 0.8);
+      r.blink -= dt;
+      if (r.blink < -0.13) r.blink = 1.9 + Math.random() * 3.2;
+      if (r.bob > 0) r.bob = Math.max(0, r.bob - dt * 3.4);
+      if (r.shockTimer > 0) r.shockTimer = Math.max(0, r.shockTimer - dt);
+      if (r.happyBounce > 0) r.happyBounce = Math.max(0, r.happyBounce - dt * 2.0);
+    });
+
+    // Microphones Spring Wobble
+    mics.forEach((m, idx) => {
+      const rest = (idx - 4.5) * 0.045 + Math.sin(state.time * 2.0 + idx) * 0.014;
+      m.vAngle += (rest - m.angle) * 68 * dt;
+      m.vAngle *= Math.pow(0.05, dt);
+      m.angle += m.vAngle * dt;
+    });
+
+    // Continuous Rolling & Hopping Acorns
+    idleAcornTimer -= dt;
+    if (idleAcornTimer <= 0) {
+      const a = acorns[Math.floor(Math.random() * acorns.length)];
+      a.vx += (Math.random() - 0.5) * 85;
+      a.vy -= 55 + Math.random() * 50;
+      a.vRot = (Math.random() - 0.5) * 6;
+      idleAcornTimer = 0.9 + Math.random() * 1.3;
+    }
+
+    acorns.forEach(a => {
+      a.vy += 480 * dt;
+      a.x += a.vx * dt;
+      a.y += a.vy * dt;
+      a.rot += a.vRot * dt;
+      a.vx *= Math.pow(0.25, dt);
+      a.vRot *= Math.pow(0.22, dt);
+
+      if (a.y > a.baseY) {
+        a.y = a.baseY;
+        a.vy = Math.abs(a.vy) > 42 ? -a.vy * 0.44 : 0;
+      }
+      if (a.x < 55) { a.x = 55; a.vx = Math.abs(a.vx) * 0.6; }
+      if (a.x > 1145) { a.x = 1145; a.vx = -Math.abs(a.vx) * 0.6; }
+    });
+
+    // Flying Bouquets Landing into Mountains
+    for (let i = state.flyingBouquets.length - 1; i >= 0; i--) {
+      const fb = state.flyingBouquets[i];
+      fb.t += dt / fb.dur;
+      if (fb.t >= 1) {
+        state.bouquets.push({
+          x: fb.tx,
+          y: fb.ty,
+          scale: fb.scale,
+          tilt: fb.tilt,
+          wrap: fb.wrap,
+          flowers: fb.flowers,
+          pop: 1.0
+        });
+        spawnPetals(fb.tx, fb.ty - 16, 8);
+        state.flyingBouquets.splice(i, 1);
+      }
+    }
+    state.bouquets.forEach(b => {
+      if (b.pop > 0) b.pop = Math.max(0, b.pop - dt * 3.2);
+    });
+
+    // Stage 3 & 4 Ambient Falling Petals
+    if (state.stage >= 3 && Math.random() < dt * (state.stage === 4 ? 8 : 3)) {
+      state.petals.push({
+        x: 60 + Math.random() * 1080,
+        y: -15,
+        vx: (Math.random() - 0.5) * 50,
+        vy: 50 + Math.random() * 55,
+        r: 7.5 + Math.random() * 5,
+        rot: Math.random() * Math.PI * 2,
+        vRot: (Math.random() - 0.5) * 3,
+        color: FLOWER_COLORS[Math.floor(Math.random() * FLOWER_COLORS.length)],
+        life: 6.0
+      });
+    }
+
+    // Update Tears
+    for (let i = state.tears.length - 1; i >= 0; i--) {
+      const tr = state.tears[i];
+      tr.vy += 690 * dt;
+      tr.x += tr.vx * dt;
+      tr.y += tr.vy * dt;
+      tr.life -= dt;
+      if (tr.y > 462 && tr.y < 502 && tr.x > 280 && tr.x < 920 && tr.vy > 0) {
+        tr.y = 462;
+        tr.vy = -tr.vy * 0.54;
+      }
+      if (tr.life <= 0 || tr.y > H + 50) state.tears.splice(i, 1);
+    }
+
+    // Update Petals
+    for (let i = state.petals.length - 1; i >= 0; i--) {
+      const pt = state.petals[i];
+      pt.vy += 52 * dt;
+      pt.vx += Math.sin(state.time * 3 + i) * 30 * dt;
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.rot += pt.vRot * dt;
+      pt.life -= dt;
+      if (pt.life <= 0 || pt.y > H + 30) state.petals.splice(i, 1);
+    }
+
+    // Update Flash Halos & Impact Bursts
+    for (let i = state.flashes.length - 1; i >= 0; i--) {
+      const fl = state.flashes[i];
+      fl.r += (fl.maxR - fl.r) * Math.min(1, dt * 18);
+      fl.alpha -= dt * 2.7;
+      if (fl.alpha <= 0) state.flashes.splice(i, 1);
+    }
+
+    for (let i = state.impactBursts.length - 1; i >= 0; i--) {
+      const ib = state.impactBursts[i];
+      ib.r += (ib.maxR - ib.r) * Math.min(1, dt * 20);
+      ib.life -= dt * 2.8;
+      if (ib.life <= 0) state.impactBursts.splice(i, 1);
+    }
+
+    for (let i = state.shockDrops.length - 1; i >= 0; i--) {
+      const sd = state.shockDrops[i];
+      sd.x += sd.vx * dt;
+      sd.y += sd.vy * dt;
+      sd.vy += 280 * dt;
+      sd.life -= dt * 1.5;
+      if (sd.life <= 0) state.shockDrops.splice(i, 1);
+    }
+
+    if (state.stage === 4) {
+      state.confetti.forEach(c => {
+        c.y += c.vy * dt;
+        c.x += Math.sin(state.time * 2.4 + c.rot) * 35 * dt;
+        c.rot += dt * 2.6;
+        if (c.y > H + 25) {
+          c.y = -20;
+          c.x = Math.random() * W;
+        }
+      });
+    }
+  }
+
+  // =========================================================================
+  // Drawing Routines (Wide Open Full-Screen Hall, Slim Trim, Crisp Visibility!)
+  // =========================================================================
+  function drawBackground() {
+    const bleedX = (viewW - W) * 0.5 + 40;
+    const bleedY = (viewH - H) * 0.5 + 40;
+
+    // 4-Stage Hall Atmosphere Color Transition
+    const wallTop = state.stage === 1 ? '#d8ece2'
+                  : state.stage === 2 ? '#e8efd6'
+                  : state.stage === 3 ? '#fdebd2'
+                  : '#ffe2ec';
+    const wallBot = state.stage >= 3 ? '#f8d4b4' : '#c0dccb';
+
+    const wallGrad = ctx.createLinearGradient(0, -bleedY, 0, 440);
+    wallGrad.addColorStop(0, wallTop);
+    wallGrad.addColorStop(1, wallBot);
+    ctx.fillStyle = wallGrad;
+    ctx.fillRect(-bleedX, -bleedY, W + bleedX * 2, 440 + bleedY);
+
+    // Cheerful subtle wallpaper stripes across the entire wide hall
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
+    for (let x = -240; x < W + 240; x += 68) {
+      ctx.fillRect(x, -bleedY, 26, 440 + bleedY);
+    }
+
+    // Wainscoting & Wide Stage Floor
+    ctx.fillStyle = '#c89b6e';
+    ctx.fillRect(-bleedX, 422, W + bleedX * 2, 11);
+    const floorGrad = ctx.createLinearGradient(0, 433, 0, H + bleedY);
+    floorGrad.addColorStop(0, '#e3ba8e');
+    floorGrad.addColorStop(0.45, '#c79362');
+    floorGrad.addColorStop(1, '#85583a');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(-bleedX, 433, W + bleedX * 2, H - 433 + bleedY);
+
+    // Stage Spotlights
+    spotlights.forEach(sp => {
+      ctx.save();
+      ctx.translate(sp.x, sp.y);
+      ctx.rotate(sp.angle + Math.sin(state.time * 0.9 + sp.x) * 0.03);
+      const alpha = state.stage === 1 ? 0.09 : (state.stage === 2 ? 0.14 : 0.23);
+      const bGrad = ctx.createLinearGradient(0, 0, 0, 520);
+      bGrad.addColorStop(0, `rgba(255, 245, 190, ${alpha})`);
+      bGrad.addColorStop(1, 'rgba(255, 245, 190, 0)');
+      ctx.fillStyle = bGrad;
+      ctx.beginPath();
+      ctx.moveTo(-18, 10);
+      ctx.lineTo(18, 10);
+      ctx.lineTo(145, 520);
+      ctx.lineTo(-145, 520);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 3 Framed Forest Paintings
+    wallFrames.forEach(fr => {
+      ctx.save();
+      ctx.translate(fr.x, fr.y);
+      ctx.rotate(fr.tilt + Math.sin(state.time * 1.3 + fr.x) * 0.012);
+      roundRectPath(ctx, -fr.w * 0.5, -fr.h * 0.5, fr.w, fr.h, 12);
+      ctx.fillStyle = '#a47148';
+      ctx.fill();
+      roundRectPath(ctx, -fr.w * 0.5 + 8, -fr.h * 0.5 + 8, fr.w - 16, fr.h - 16, 8);
+      ctx.fillStyle = '#fff9ec';
+      ctx.fill();
+
+      if (fr.type === 'acorn') {
+        drawAcorn(0, 5, 16, 0.15, 0, false);
+      } else if (fr.type === 'tree') {
+        ctx.fillStyle = '#8d5b4c';
+        ctx.fillRect(-6, 10, 12, 20);
+        ctx.fillStyle = '#52b788';
+        ctx.beginPath(); ctx.arc(0, -4, 23, 0, Math.PI * 2); ctx.fill();
+      } else {
+        // Cute honey pot painting for our Bear!
+        roundRectPath(ctx, -16, -8, 32, 28, 10);
+        ctx.fillStyle = '#ffb703';
+        ctx.fill();
+        roundRectPath(ctx, -18, -13, 36, 9, 4);
+        ctx.fillStyle = '#fb8500';
+        ctx.fill();
+      }
+      ctx.restore();
+    });
+
+    // Collapsed Giant Acorn Mountain in Back-Right
+    drawCollapsedAcornMound();
+
+    // 2 Potted Plants
+    drawPottedPlant(238, 428);
+    drawPottedPlant(962, 428);
+
+    // Left & Right Bouquet Mountain Pedestals + Starter Flowers (24 blossoms from start!)
+    drawBouquetStand(122, 452);
+    drawBouquetStand(1078, 452);
+    starterBouquets.forEach(b => drawBouquetItem(b, 0));
+  }
+
+  function drawCollapsedAcornMound() {
+    ctx.save();
+    ctx.translate(880, 396);
+    ctx.fillStyle = 'rgba(75, 42, 18, 0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 34, 130, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tipped-over wooden acorn barrel
+    ctx.save();
+    ctx.translate(42, -16);
+    ctx.rotate(-0.6);
+    roundRectPath(ctx, -40, -34, 80, 68, 14);
+    ctx.fillStyle = '#b57c4a';
+    ctx.fill();
+    ctx.strokeStyle = '#7f4f24';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+    ctx.restore();
+
+    const seeds = [[-56, 14], [-26, 4], [2, -6], [28, 8], [-40, -14], [-10, -20], [16, -10]];
+    seeds.forEach((pt, i) => {
+      drawAcorn(pt[0], pt[1], 14, (i - 3) * 0.35, i % 3, state.stage === 4);
+    });
+    ctx.restore();
+  }
+
+  function drawPottedPlant(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    const sway = Math.sin(state.time * 2.1 + x) * 0.05;
+    for (let i = -2; i <= 2; i++) {
+      ctx.save();
+      ctx.rotate(i * 0.25 + sway);
+      ctx.fillStyle = i % 2 === 0 ? '#52b788' : '#74c69d';
+      ctx.beginPath();
+      ctx.ellipse(0, -38, 11, 30, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.fillStyle = '#d97757';
+    ctx.beginPath();
+    ctx.moveTo(-21, -16); ctx.lineTo(21, -16);
+    ctx.lineTo(16, 16);  ctx.lineTo(-16, 16);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBouquetStand(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    roundRectPath(ctx, -78, 0, 156, 16, 8);
+    ctx.fillStyle = '#9c6644';
+    ctx.fill();
+    ctx.fillStyle = '#7f5539';
+    ctx.fillRect(-56, 16, 14, 44);
+    ctx.fillRect(42, 16, 14, 44);
+    ctx.restore();
+  }
+
+  function drawAcorn(x, y, r, rot, tone, withFlower) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+
+    ctx.fillStyle = tone === 0 ? '#b86b2b' : (tone === 1 ? '#cc7e3b' : '#a65e22');
+    ctx.beginPath();
+    ctx.ellipse(0, r * 0.14, r * 0.85, r, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,245,220,0.42)';
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.28, r * 0.05, r * 0.22, r * 0.4, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#6f4518';
+    ctx.beginPath();
+    ctx.arc(0, -r * 0.25, r * 0.92, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#583101';
+    ctx.lineWidth = Math.max(2, r * 0.2);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 1.08);
+    ctx.lineTo(2, -r * 1.35);
+    ctx.stroke();
+
+    if (withFlower) {
+      drawBlossom(r * 0.45, -r * 0.85, r * 0.46, '#ff8fab');
+    }
+    ctx.restore();
+  }
+
+  function drawBlossom(x, y, r, color) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * r * 0.55, Math.sin(a) * r * 0.55, r * 0.48, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#ffe066';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.36, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStar(x, y, outerR, innerR, pts, color, rotOffset = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(state.time * 2.4 + rotOffset);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (let i = 0; i < pts * 2; i++) {
+      const rad = i % 2 === 0 ? outerR : innerR;
+      const a = (i / (pts * 2)) * Math.PI * 2;
+      if (i === 0) ctx.moveTo(Math.cos(a) * rad, Math.sin(a) * rad);
+      else ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Forest Bear Protagonist (Unmistakable Whole-Body Bowing + Bump Tower!)
+  // =========================================================================
+  function drawBearChair() {
+    ctx.save();
+    ctx.translate(state.bearX - 10, 430);
+    roundRectPath(ctx, -72, -125, 144, 125, 24);
+    ctx.fillStyle = '#7f4f24';
+    ctx.fill();
+    roundRectPath(ctx, -56, -109, 112, 95, 18);
+    ctx.fillStyle = '#e07a5f';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawBearUpperBody(onlyHeadBonkOverlay = false) {
+    const ang = state.bowAngle;
+    const pose = getBearPose(ang);
+    const inSweetSpot = ang >= 0.60 && ang < 1.24;
+    const isBonked = ang >= 1.22 || state.bonkFlashTimer > 0.28;
+    const isHonest = state.honestShockTimer > 0;
+
+    if (!onlyHeadBonkOverlay) {
+      // Sweet-spot warm flower aura behind Bear so child immediately sees "Just Right!"
+      if (inSweetSpot) {
+        ctx.save();
+        const pulse = 1 + Math.sin(state.time * 9) * 0.06;
+        const aura = ctx.createRadialGradient(pose.headX, pose.headY, 20, pose.headX, pose.headY, 165 * pulse);
+        aura.addColorStop(0, 'rgba(255, 215, 130, 0.58)');
+        aura.addColorStop(0.55, 'rgba(255, 145, 175, 0.30)');
+        aura.addColorStop(1, 'rgba(255, 145, 175, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(pose.headX, pose.headY, 165 * pulse, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Bear Torso (Tilts dramatically & bends forward toward the press table!)
+      ctx.save();
+      ctx.translate(state.bearX, state.bearPivotY);
+      ctx.rotate(pose.bodyTilt);
+
+      const breathe = Math.sin(state.time * 2.8) * 0.02;
+      const stretchY = 1 - pose.t * 0.16 + breathe;
+      const stretchX = 1 + pose.t * 0.12 - breathe * 0.5;
+      ctx.scale(stretchX, stretchY);
+
+      // Warm chestnut-brown Bear torso
+      ctx.fillStyle = '#9c5a2e';
+      ctx.beginPath();
+      ctx.ellipse(0, -86, 94, 95, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Honey-cream Bear tummy patch
+      ctx.fillStyle = '#f9e5c8';
+      ctx.beginPath();
+      ctx.ellipse(4, -74, 60, 62, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Comical Red Apology Necktie (dangles forward & flops when bowing!)
+      ctx.save();
+      ctx.translate(4, -124);
+      ctx.rotate(pose.bodyTilt * 0.45 + (isHonest ? Math.sin(state.time * 35) * 0.5 : 0));
+      ctx.fillStyle = '#e63946';
+      ctx.beginPath();
+      ctx.moveTo(-11, 0);
+      ctx.lineTo(11, 0);
+      ctx.lineTo(16, 44);
+      ctx.lineTo(0, 58);
+      ctx.lineTo(-16, 44);
+      ctx.closePath();
+      ctx.fill();
+      roundRectPath(ctx, -12, -7, 24, 14, 5);
+      ctx.fillStyle = '#b51724';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.restore();
+    }
+
+    // If onlyHeadBonkOverlay is true, we draw the head & paws AFTER the press table
+    // whenever bowAngle >= 0.65 so the bear's head & hands clearly lean OVER & SLAM ONTO the tabletop!
+    const drawOverTable = ang >= 0.65;
+    if (onlyHeadBonkOverlay !== drawOverTable) return;
+
+    ctx.save();
+    ctx.translate(pose.headX, pose.headY);
+
+    // Squash when slamming onto the wooden table!
+    const bonkSquash = ang > 1.24 ? Math.min(0.18, (ang - 1.24) * 0.75) : 0;
+    ctx.rotate(pose.bodyTilt * 0.55);
+    ctx.scale(1 + bonkSquash, 1 - bonkSquash * 0.85);
+
+    // Towering Head Bump Collection ("たんこぶコレクション") with Orbiting Yellow Stars!
+    drawHeadBumpTower(pose.bodyTilt);
+
+    // Round Bear Ears on top-left & top-right of head (always wiggling!)
+    [-1, 1].forEach(side => {
+      ctx.save();
+      ctx.translate(side * 64, -56);
+      ctx.rotate(side * (0.22 + state.earTwitch));
+      ctx.fillStyle = '#82461f';
+      ctx.beginPath();
+      ctx.arc(0, 0, 27, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f9dcc4';
+      ctx.beginPath();
+      ctx.arc(0, 2, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Big Round Bear Head
+    ctx.fillStyle = '#9c5a2e';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 88, 76, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crown fur tuft (rotates forward as bear bows deeply!)
+    ctx.fillStyle = '#82461f';
+    ctx.beginPath();
+    ctx.ellipse(0, -64 + pose.t * 14, 28, 10 + pose.t * 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fukuwarai Face Parts (shift comically & tilt downward during bow)
+    const fx = state.fukuShiftX;
+    const fy = state.fukuShiftY + pose.t * 18;
+    ctx.save();
+    ctx.translate(fx, fy);
+
+    // Rosy Fukuwarai Cheeks
+    ctx.fillStyle = 'rgba(255, 105, 140, 0.6)';
+    ctx.beginPath();
+    ctx.ellipse(-52, 16, 17, 11, 0, 0, Math.PI * 2);
+    ctx.ellipse(52, 16, 17, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Honey-Cream Round Bear Muzzle
+    ctx.fillStyle = '#fbe6cc';
+    ctx.beginPath();
+    ctx.ellipse(0, 18, 34, 25, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cute Bear Nose
+    ctx.fillStyle = '#3b1f10';
+    ctx.beginPath();
+    ctx.ellipse(0, 8, 13, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.beginPath();
+    ctx.ellipse(-4, 6, 4, 2.5, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Fukuwarai Eyes
+    [-1, 1].forEach(side => {
+      ctx.save();
+      ctx.translate(side * 33, -7);
+
+      if (isBonked) {
+        // Big comical "> <" bonk eyes!
+        ctx.strokeStyle = '#fff8eb';
+        ctx.lineWidth = 5.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        if (side < 0) {
+          ctx.moveTo(-10, -8); ctx.lineTo(8, 0); ctx.lineTo(-10, 8);
+        } else {
+          ctx.moveTo(10, -8); ctx.lineTo(-8, 0); ctx.lineTo(10, 8);
+        }
+        ctx.stroke();
+      } else if (inSweetSpot && side === 1) {
+        // Slyly peeking one big shiny eye at the reporters while bowing ("上手な謝るふり"!)
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(0, 0, 13.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#26140c';
+        ctx.beginPath(); ctx.arc(3, 1, 8.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(6, -3, 3.8, 0, Math.PI * 2); ctx.fill();
+      } else if (inSweetSpot && side === -1) {
+        // Other eye squeezed shut in dramatic fake remorse!
+        ctx.strokeStyle = '#26140c';
+        ctx.lineWidth = 4.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 3, 10, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      } else if (isHonest) {
+        // Wide innocent honest eyes!
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(0, 0, 13, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#26140c';
+        ctx.beginPath(); ctx.arc(0, 0, 6.5, 0, Math.PI * 2); ctx.fill();
+      } else if (state.blinkTimer < 0) {
+        ctx.strokeStyle = '#26140c';
+        ctx.lineWidth = 4.5;
+        ctx.beginPath(); ctx.moveTo(-10, 0); ctx.lineTo(10, 0); ctx.stroke();
+      } else {
+        ctx.fillStyle = '#26140c';
+        ctx.beginPath(); ctx.arc(0, 0, 11.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(-3.5, -4, 4.5, 0, Math.PI * 2);
+        ctx.arc(4, 3, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Sparkling Crocodile Tears clinging to eyes!
+      if (state.fakeTearsOn && !isHonest) {
+        const tw = Math.sin(state.time * 8 + side) * 2.2;
+        ctx.fillStyle = '#48cae4';
+        ctx.beginPath();
+        ctx.arc(side * 9, 10 + tw, inSweetSpot ? 9.5 : 7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(side * 9 - 2.5, 7.5 + tw, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Thick Comical Fukuwarai Sticker Eyebrows
+      ctx.save();
+      ctx.translate(0, -21);
+      const browAng = inSweetSpot ? side * 0.44
+                    : isHonest ? -side * 0.25
+                    : state.fukuBrowType === 0 ? side * 0.30
+                    : state.fukuBrowType === 1 ? -side * 0.16 : 0.05;
+      ctx.rotate(browAng);
+      roundRectPath(ctx, -13, -5, 26, 10, 5);
+      ctx.fillStyle = '#fbe6cc';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.restore();
+    });
+
+    // Fukuwarai Mouth
+    ctx.strokeStyle = '#3b1f10';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    if (isHonest) {
+      ctx.fillStyle = '#ff5d8f';
+      ctx.arc(0, 22, 12, 0, Math.PI);
+      ctx.fill();
+    } else if (isBonked) {
+      ctx.fillStyle = '#ff5d8f';
+      ctx.ellipse(0, 26, 11, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (state.fukuMouthType === 0 || inSweetSpot) {
+      ctx.moveTo(-11, 28);
+      ctx.quadraticCurveTo(0, 19 + Math.sin(state.time * 15) * 2.5, 11, 28);
+      ctx.stroke();
+    } else if (state.fukuMouthType === 1) {
+      ctx.moveTo(-12, 23);
+      ctx.quadraticCurveTo(-6, 30, 0, 23);
+      ctx.quadraticCurveTo(6, 30, 12, 23);
+      ctx.stroke();
+    } else {
+      ctx.arc(0, 26, 6.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.restore(); // end Fukuwarai face shift
+
+    // Big Expressive Bear Paws (press together or rest on table when bowing!)
+    [-1, 1].forEach(side => {
+      ctx.save();
+      const px = side * (66 - pose.t * 24);
+      const py = 46 - pose.t * 20;
+      ctx.translate(px, py);
+      ctx.rotate(side * -0.35);
+      ctx.fillStyle = '#82461f';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 23, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f9dcc4';
+      ctx.beginPath();
+      ctx.arc(0, 2, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // Extra orbiting dizzy stars right after a table bonk!
+    if (state.bonkFlashTimer > 0) {
+      for (let s = 0; s < 4; s++) {
+        const a = state.time * 6 + (s / 4) * Math.PI * 2;
+        drawStar(Math.cos(a) * 86, -44 + Math.sin(a) * 22, 16, 7, 5, '#ffd166', s);
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawHeadBumpTower(bodyTilt) {
+    if (state.bumps.length === 0) return;
+    ctx.save();
+    ctx.translate(0, -68);
+    ctx.rotate(-bodyTilt * 0.45);
+
+    const visibleCount = Math.min(state.bumps.length, 15);
+    let curY = 0;
+
+    for (let i = 0; i < visibleCount; i++) {
+      const b = state.bumps[i];
+      const r = 27 * b.scale;
+      const swayX = Math.sin(state.time * 3.8 + i * 0.55) * (i + 1) * 1.8 + state.bumpSway * (i + 1) * 15;
+
+      ctx.save();
+      ctx.translate(swayX, curY - r * 0.72);
+      ctx.rotate(b.tilt);
+
+      // Big Shiny Cartoon Pink Bump ("たんこぶ")
+      const grad = ctx.createRadialGradient(-r * 0.3, -r * 0.3, 2, 0, 0, r * 1.15);
+      grad.addColorStop(0, '#ffe5ec');
+      grad.addColorStop(0.5, '#ff758f');
+      grad.addColorStop(1, '#c9184a');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r * 1.12, r * 0.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#a4133c';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Glossy highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.beginPath();
+      ctx.ellipse(-r * 0.35, -r * 0.28, r * 0.28, r * 0.16, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Bright Yellow Orbiting Star per Bump!
+      const sx = Math.cos(b.starPhase + i) * (r + 16);
+      const sy = Math.sin(b.starPhase + i) * (r * 0.42);
+      drawStar(sx, sy, 10.5, 5, 5, '#ffd166', i);
+
+      ctx.restore();
+      curY -= r * 1.28;
+    }
+
+    if (state.bumps.length > 15) {
+      drawStar(0, curY - 20, 20, 9, 5, '#ffd166');
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Press Table, Props & 10 Microphones
+  // =========================================================================
+  function drawTableAndMics() {
+    const sx = state.tableShake > 0 ? Math.sin(state.time * 68) * state.tableShake * 11 : 0;
+    const sy = state.tableShake > 0 ? Math.cos(state.time * 62) * state.tableShake * 9 : 0;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // Crisp Press Tablecloth
+    roundRectPath(ctx, 275, 458, 650, 108, 16);
+    ctx.fillStyle = '#faf5ea';
+    ctx.fill();
+    ctx.strokeStyle = '#d5c5ae';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+
+    ctx.fillStyle = '#efe6d5';
+    for (let x = 305; x < 895; x += 58) {
+      ctx.fillRect(x, 476, 26, 86);
+    }
+
+    // Wooden Tabletop Rim (Target of the Bear's Forehead Bonk!)
+    roundRectPath(ctx, 265, 452, 670, 24, 10);
+    ctx.fillStyle = '#9c6644';
+    ctx.fill();
+
+    // Stage 4 Finale: Table gets festooned with Flowers & Acorns!
+    if (state.stage === 4) {
+      ctx.strokeStyle = '#52b788';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(290, 498);
+      ctx.quadraticCurveTo(445, 530, 600, 498);
+      ctx.quadraticCurveTo(755, 530, 910, 498);
+      ctx.stroke();
+      for (let i = 0; i <= 8; i++) {
+        const gx = 300 + i * 75;
+        const gy = 506 + (i % 2) * 13;
+        if (i % 2 === 0) drawBlossom(gx, gy, 13, FLOWER_COLORS[i % FLOWER_COLORS.length]);
+        else drawAcorn(gx, gy + 2, 9, 0.2, 0, false);
+      }
+    }
+
+    // Acorn Nameplate (placed left of center so center bonk spot is wide open!)
+    ctx.save();
+    ctx.translate(425, 450);
+    roundRectPath(ctx, -32, -25, 64, 28, 7);
+    ctx.fillStyle = '#fff';
+    ctx.fill();
+    ctx.strokeStyle = '#b08968';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    drawAcorn(0, -10, 8, 0.2, 0, false);
+    ctx.restore();
+
+    // Water Pitcher & Wobbling Cup
+    ctx.save();
+    ctx.translate(738, 446);
+    roundRectPath(ctx, -14, -28, 28, 32, 8);
+    ctx.fillStyle = 'rgba(200, 240, 255, 0.82)';
+    ctx.fill();
+    ctx.fillStyle = '#48cae4';
+    ctx.fillRect(-11, -13, 22, 14);
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(waterCup.x, 448);
+    ctx.rotate(Math.sin(state.time * 30) * waterCup.wobble * 0.3);
+    roundRectPath(ctx, -10, -20, 20, 22, 5);
+    ctx.fillStyle = 'rgba(215, 246, 255, 0.88)';
+    ctx.fill();
+    ctx.fillStyle = '#48cae4';
+    ctx.fillRect(-8, -10, 16, 10);
+    ctx.restore();
+
+    // 10 Springy Microphones
+    mics.forEach(m => {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.fillStyle = '#495057';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 12, 5.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.rotate(m.angle);
+      ctx.strokeStyle = '#343a40';
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(m.angle * 16, -m.stemH * 0.5, 0, -m.stemH);
+      ctx.stroke();
+
+      ctx.translate(0, -m.stemH - 6);
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 10.5, 13.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.38)';
+      ctx.beginPath();
+      ctx.arc(-3, -4, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Growing Forgiveness Bouquet Mountains (Left & Right Stage Sides)
+  // =========================================================================
+  function drawBouquetMountains() {
+    state.bouquets.forEach(b => drawBouquetItem(b, b.pop));
+
+    state.flyingBouquets.forEach(fb => {
+      const t = fb.t;
+      const x = fb.sx + (fb.tx - fb.sx) * t;
+      const arc = Math.sin(t * Math.PI) * 210;
+      const y = fb.sy + (fb.ty - fb.sy) * t - arc;
+      drawBouquetItem({
+        x,
+        y,
+        scale: fb.scale * (0.78 + 0.22 * t),
+        tilt: fb.tilt + (1 - t) * 1.3,
+        wrap: fb.wrap,
+        flowers: fb.flowers
+      }, 0);
+    });
+  }
+
+  function drawBouquetItem(b, pop) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    const sc = b.scale * (1 + Math.sin(pop * Math.PI) * 0.32);
+    ctx.scale(sc, sc);
+    ctx.rotate(b.tilt);
+
+    ctx.fillStyle = b.wrap;
+    ctx.beginPath();
+    ctx.moveTo(-29, -14);
+    ctx.lineTo(29, -14);
+    ctx.lineTo(9, 34);
+    ctx.lineTo(-9, 34);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(180, 120, 130, 0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = '#ff4d6d';
+    ctx.beginPath();
+    ctx.ellipse(-8, 12, 8, 5, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(8, 12, 8, 5, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#52b788';
+    ctx.beginPath();
+    ctx.arc(-20, -18, 13, 0, Math.PI * 2);
+    ctx.arc(20, -18, 13, 0, Math.PI * 2);
+    ctx.arc(0, -25, 15, 0, Math.PI * 2);
+    ctx.fill();
+
+    b.flowers.forEach(fl => {
+      drawBlossom(fl.ox, fl.oy, fl.r, fl.color);
+    });
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 14 Animal Reporters & 12 Cameras (100% Inside Screen, Zero Clipping!)
+  // =========================================================================
+  function drawPressPit() {
+    const gentle = getGentleness();
+    for (let row = 0; row <= 1; row++) {
+      reporters.forEach(r => {
+        if (r.row === row) drawReporter(r, gentle);
+      });
+      cameras.forEach(c => {
+        if (c.row === row) drawCamera(c, gentle);
+      });
+    }
+  }
+
+  function drawReporter(r, gentle) {
+    const bobY = -Math.sin(r.bob * Math.PI) * 12 - Math.sin(r.happyBounce * Math.PI) * 16;
+    const swayX = Math.sin(state.time * 2.0 + r.index) * 2.5;
+
+    ctx.save();
+    ctx.translate(r.x + swayX, r.y + bobY);
+    const sc = r.row === 0 ? 0.88 : 0.98;
+    ctx.scale(sc, sc);
+
+    // Reporter Vest / Shoulders (compact so bottom sits cleanly inside viewport!)
+    ctx.fillStyle = r.index % 2 === 0 ? '#457b9d' : '#6d597a';
+    ctx.beginPath();
+    ctx.ellipse(0, 32, 34, 24, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Continuous Ear Movement
+    const earWig = Math.sin(r.earPhase) * 0.15;
+    ctx.fillStyle = r.color;
+    if (r.species === 'rabbit') {
+      [-1, 1].forEach(s => {
+        ctx.save();
+        ctx.translate(s * 14, -22);
+        ctx.rotate(s * 0.12 + earWig);
+        ctx.fillStyle = r.color;
+        ctx.beginPath(); ctx.ellipse(0, -15, 7.5, 20, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffb3c6';
+        ctx.beginPath(); ctx.ellipse(0, -14, 3.8, 13, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      });
+    } else if (r.species === 'fox' || r.species === 'cat' || r.species === 'squirrel') {
+      [-1, 1].forEach(s => {
+        ctx.save();
+        ctx.translate(s * 19, -21);
+        ctx.rotate(s * 0.24 + earWig);
+        ctx.beginPath();
+        ctx.moveTo(-9, 6); ctx.lineTo(0, -17); ctx.lineTo(9, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      });
+    } else if (r.species !== 'duck' && r.species !== 'frog' && r.species !== 'owl') {
+      [-1, 1].forEach(s => {
+        ctx.save();
+        ctx.translate(s * 23, -19);
+        ctx.rotate(earWig);
+        ctx.fillStyle = r.species === 'panda' ? '#2b2d42' : r.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, r.species === 'koala' || r.species === 'mouse' ? 13 : 9.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+
+    // Reporter Head
+    ctx.fillStyle = r.color;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 30, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (r.species === 'panda') {
+      ctx.fillStyle = '#2b2d42';
+      ctx.beginPath();
+      ctx.ellipse(-10, -2, 7.5, 5.5, -0.2, 0, Math.PI * 2);
+      ctx.ellipse(10, -2, 7.5, 5.5, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (r.species === 'duck') {
+      ctx.fillStyle = '#fb8500';
+      ctx.beginPath(); ctx.ellipse(0, 7, 10, 5.5, 0, 0, Math.PI * 2); ctx.fill();
+    } else if (r.species === 'pig') {
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath(); ctx.ellipse(0, 6, 9.5, 6.5, 0, 0, Math.PI * 2); ctx.fill();
+    }
+
+    if (r.index % 3 === 0) {
+      ctx.fillStyle = '#588157';
+      roundRectPath(ctx, -19, -30, 38, 11, 5);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(-7, -28, 14, 6);
+    }
+
+    // Reporter Expression Accumulation (Skeptical -> Warm Blushing Smile!)
+    const isShocked = r.shockTimer > 0;
+    if (gentle > 0.25 && !isShocked) {
+      ctx.fillStyle = `rgba(255, 105, 140, ${0.25 + gentle * 0.5})`;
+      ctx.beginPath();
+      ctx.arc(-17, 6, 6, 0, Math.PI * 2);
+      ctx.arc(17, 6, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    [-1, 1].forEach(s => {
+      const ex = s * 10.5;
+      const ey = -3;
+      if (isShocked) {
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.arc(ex, ey, 6.5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#111';
+        ctx.beginPath(); ctx.arc(ex, ey, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#d00000';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(ex - s * 7, ey - 9);
+        ctx.lineTo(ex + s * 6, ey - 5);
+        ctx.stroke();
+      } else if (gentle >= 0.5 || state.stage === 4 || r.happyBounce > 0.2) {
+        ctx.strokeStyle = r.species === 'panda' ? '#fff' : '#2b1912';
+        ctx.lineWidth = 3;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(ex, ey + 2, 5.2, Math.PI * 1.1, Math.PI * 1.9);
+        ctx.stroke();
+      } else if (r.blink < 0) {
+        ctx.strokeStyle = '#2b1912';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath(); ctx.moveTo(ex - 5, ey); ctx.lineTo(ex + 5, ey); ctx.stroke();
+      } else {
+        ctx.fillStyle = r.species === 'panda' ? '#fff' : '#2b1912';
+        ctx.beginPath(); ctx.arc(ex, ey, 4, 0, Math.PI * 2); ctx.fill();
+        if (gentle < 0.2) {
+          ctx.strokeStyle = '#2b1912';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(ex - s * 5, ey - 8);
+          ctx.lineTo(ex + s * 5, ey - 6);
+          ctx.stroke();
+        }
+      }
+    });
+
+    if (!isShocked && gentle > 0.3 && r.species !== 'duck') {
+      ctx.strokeStyle = '#2b1912';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(0, 7, 5, 0.1, Math.PI - 0.1);
+      ctx.stroke();
+    }
+
+    // Continuous Note-Taking Notepad & Moving Pencil
+    const scribX = Math.sin(r.notePhase) * 5;
+    const scribY = Math.cos(r.notePhase * 1.5) * 2.5;
+    ctx.save();
+    ctx.translate(-21, 20);
+    roundRectPath(ctx, -10, -12, 20, 24, 4);
+    ctx.fillStyle = '#fffdf7';
+    ctx.fill();
+    ctx.strokeStyle = '#adb5bd';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.translate(scribX, scribY);
+    ctx.rotate(-0.5);
+    ctx.fillStyle = '#ffb703';
+    ctx.fillRect(-2, -11, 4, 15);
+    ctx.restore();
+
+    if (isShocked) {
+      ctx.fillStyle = '#ef233c';
+      roundRectPath(ctx, -3.5, -54, 7, 14, 3);
+      ctx.fill();
+      ctx.beginPath(); ctx.arc(0, -34, 3.6, 0, Math.PI * 2); ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  function drawCamera(c, gentle) {
+    ctx.save();
+    const jumpY = -Math.sin(c.jump * Math.PI) * 14;
+    ctx.translate(c.x, c.y + jumpY);
+
+    if (c.onTripod) {
+      ctx.strokeStyle = '#495057';
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(0, 10); ctx.lineTo(-12, 38);
+      ctx.moveTo(0, 10); ctx.lineTo(0, 40);
+      ctx.moveTo(0, 10); ctx.lineTo(12, 38);
+      ctx.stroke();
+    }
+
+    const pop = 1 + c.flashTimer * 0.25;
+    ctx.scale(pop, pop);
+
+    roundRectPath(ctx, -19, -13, 38, 26, 6);
+    ctx.fillStyle = c.flashTimer > 0.35 ? '#6c757d' : '#343a40';
+    ctx.fill();
+
+    roundRectPath(ctx, -9, -22, 18, 10, 3);
+    ctx.fillStyle = c.flashTimer > 0.08 ? '#fff' : '#ced4da';
+    ctx.fill();
+
+    ctx.fillStyle = '#adb5bd';
+    ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#1d3557';
+    ctx.beginPath(); ctx.arc(0, 0, 8, 0, Math.PI * 2); ctx.fill();
+
+    const glint = (Math.sin(c.glintPhase) + 1) * 0.5;
+    ctx.fillStyle = `rgba(255,255,255,${0.4 + glint * 0.5})`;
+    ctx.beginPath(); ctx.arc(-3, -3, 3, 0, Math.PI * 2); ctx.fill();
+
+    // Unmistakable Bright Starburst on Active Camera Flash!
+    if (c.flashTimer > 0) {
+      const col = gentle > 0.55
+        ? `rgba(255, 220, 170, ${c.flashTimer})`
+        : `rgba(255, 255, 255, ${c.flashTimer})`;
+      drawStar(0, -16, 40 * c.flashTimer, 15 * c.flashTimer, 8, col);
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Ultra-Slim Decorative Edge Trim (~2.5% width) & Picture-Only Top Medallions
+  // =========================================================================
+  function drawSlimEdgeTrimAndGarlands() {
+    // 4 Ceiling Garlands (Become Lush Flower-and-Acorn Garlands in Finale Stage 4!)
+    garlands.forEach((g, idx) => {
+      const sway = Math.sin(state.time * 1.6 + idx) * 5;
+      const cx = (g.x1 + g.x2) * 0.5;
+      const cy = Math.max(g.y1, g.y2) + g.sag + sway;
+
+      ctx.strokeStyle = state.stage === 4 ? '#52b788' : '#b08968';
+      ctx.lineWidth = state.stage === 4 ? 6 : 3;
+      ctx.beginPath();
+      ctx.moveTo(g.x1, g.y1);
+      ctx.quadraticCurveTo(cx, cy, g.x2, g.y2);
+      ctx.stroke();
+
+      for (let t = 0.18; t <= 0.84; t += 0.21) {
+        const inv = 1 - t;
+        const px = inv * inv * g.x1 + 2 * inv * t * cx + t * t * g.x2;
+        const py = inv * inv * g.y1 + 2 * inv * t * cy + t * t * g.y2;
+
+        if (state.stage === 4) {
+          if (Math.round(t * 10) % 2 === 0) {
+            drawBlossom(px, py + 4, 13, FLOWER_COLORS[(idx + Math.round(t * 10)) % FLOWER_COLORS.length]);
+          } else {
+            drawAcorn(px, py + 8, 9, 0.1, 1, false);
+          }
+        } else {
+          ctx.fillStyle = FLOWER_COLORS[(idx + Math.round(t * 10)) % FLOWER_COLORS.length];
+          ctx.beginPath();
+          ctx.moveTo(px - 9, py);
+          ctx.lineTo(px + 9, py);
+          ctx.lineTo(px, py + 17);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    });
+
+    // 4 Ceiling Spotlight Fixtures
+    spotlights.forEach(sp => {
+      ctx.fillStyle = '#495057';
+      roundRectPath(ctx, sp.x - 14, sp.y - 10, 28, 18, 5);
+      ctx.fill();
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath(); ctx.arc(sp.x, sp.y + 6, 8, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Ultra-Slim Decorative Curtain Trim pinned right at the actual outer screen edges (only ~24px wide!)
+    const leftEdge = -(viewW - W) * 0.5;
+    const rightEdge = W + (viewW - W) * 0.5;
+    const topEdge = -(viewH - H) * 0.5;
+    const botEdge = H + (viewH - H) * 0.5;
+    const sway = Math.sin(state.time * 1.2) * 3;
+
+    // Left slim ribbon trim
+    ctx.fillStyle = '#b23a48';
+    ctx.beginPath();
+    ctx.moveTo(leftEdge - 10, topEdge);
+    ctx.lineTo(leftEdge + 26, topEdge);
+    ctx.quadraticCurveTo(leftEdge + 18 + sway, H * 0.45, leftEdge + 24, botEdge);
+    ctx.lineTo(leftEdge - 10, botEdge);
+    ctx.closePath();
+    ctx.fill();
+
+    // Right slim ribbon trim
+    ctx.beginPath();
+    ctx.moveTo(rightEdge + 10, topEdge);
+    ctx.lineTo(rightEdge - 26, topEdge);
+    ctx.quadraticCurveTo(rightEdge - 18 - sway, H * 0.45, rightEdge - 24, botEdge);
+    ctx.lineTo(rightEdge + 10, botEdge);
+    ctx.closePath();
+    ctx.fill();
+
+    // Slim top valance scallops (only 16px tall!)
+    ctx.fillStyle = '#9e2a3b';
+    for (let x = leftEdge - 40; x < rightEdge + 80; x += 96) {
+      ctx.beginPath();
+      ctx.arc(x + 48, topEdge, 50, 0, Math.PI);
+      ctx.fill();
+    }
+
+    // Small, Semi-Transparent Picture-Only 4-Stage Progress Pill (Zero Text Signboard!)
+    drawCompactStagePill(topEdge);
+  }
+
+  function drawCompactStagePill(topEdge) {
+    const py = Math.max(28, topEdge + 30);
+    ctx.save();
+    ctx.translate(600, py);
+    const pulse = 1 + Math.sin(state.stagePulse * Math.PI) * 0.14;
+    ctx.scale(pulse, pulse);
+
+    roundRectPath(ctx, -112, -18, 224, 36, 18);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.46)';
+    ctx.fill();
+
+    for (let s = 1; s <= 4; s++) {
+      const mx = (s - 2.5) * 52;
+      const reached = state.stage >= s;
+      const current = state.stage === s;
+
+      ctx.save();
+      ctx.translate(mx, 0);
+      const sc = current ? 1.15 + Math.sin(state.time * 4) * 0.05 : 0.92;
+      ctx.scale(sc, sc);
+
+      ctx.fillStyle = reached ? 'rgba(255, 209, 102, 0.92)' : 'rgba(255, 255, 255, 0.55)';
+      ctx.beginPath(); ctx.arc(0, 0, 14, 0, Math.PI * 2); ctx.fill();
+
+      if (s === 1) {
+        ctx.fillStyle = reached ? '#ef476f' : '#adb5bd';
+        ctx.beginPath(); ctx.arc(0, -2, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.fillRect(-1.5, 3, 3, 6);
+      } else if (s === 2) {
+        drawStar(0, 0, 9, 4, 6, reached ? '#fb8500' : '#adb5bd');
+      } else if (s === 3) {
+        drawBlossom(0, 0, 8.5, reached ? '#ff4d6d' : '#adb5bd');
+      } else {
+        drawBlossom(-4, 0, 6.5, reached ? '#ff4d6d' : '#adb5bd');
+        drawAcorn(5, 1, 5, 0.2, 0, false);
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Picture Controls, Bow-Depth Picture Gauge & Flash Beams / Particles
+  // =========================================================================
+  function drawInteractiveBubblesAndGauge() {
+    // 1. Honest Confession Thought Bubble (Left)
+    ctx.save();
+    const hBob = Math.sin(state.time * 2.5) * 5;
+    const hSc = 1 + honestBubble.pulse * 0.24;
+    ctx.translate(honestBubble.x, honestBubble.y + hBob);
+    ctx.scale(hSc, hSc);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.beginPath(); ctx.arc(54, 38, 6.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(41, 25, 10, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = 'rgba(255,253,248,0.94)';
+    ctx.strokeStyle = '#ffb703';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, honestBubble.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    drawAcorn(-14, 3, 15, -0.25, 1, false);
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath(); ctx.arc(16, -3, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#583101';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(11, -6, 3, Math.PI, 0);
+    ctx.moveTo(18, -6);
+    ctx.arc(21, -6, 3, Math.PI, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#ef476f';
+    ctx.beginPath(); ctx.arc(16, 0, 6.5, 0, Math.PI); ctx.fill();
+    ctx.restore();
+
+    // 2. Pretend Tear & Fukuwarai Toggle Bubble (Right)
+    ctx.save();
+    const tBob = Math.sin(state.time * 2.5 + 1.4) * 5;
+    const tSc = 1 + tearBubble.pulse * 0.24;
+    ctx.translate(tearBubble.x, tearBubble.y + tBob);
+    ctx.scale(tSc, tSc);
+
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.beginPath(); ctx.arc(-52, 38, 6.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-39, 25, 10, 0, Math.PI * 2); ctx.fill();
+
+    ctx.fillStyle = state.fakeTearsOn ? 'rgba(232,249,253,0.95)' : 'rgba(248,249,250,0.9)';
+    ctx.strokeStyle = state.fakeTearsOn ? '#48cae4' : '#ced4da';
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(0, 0, tearBubble.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = state.fakeTearsOn ? '#00b4d8' : '#adb5bd';
+    ctx.beginPath();
+    ctx.moveTo(0, -22);
+    ctx.quadraticCurveTo(19, 2, 15, 13);
+    ctx.arc(0, 11, 15, 0, Math.PI);
+    ctx.quadraticCurveTo(-19, 2, 0, -22);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(-5, 8, 4.2, 0, Math.PI * 2); ctx.fill();
+    if (state.fakeTearsOn) {
+      drawStar(19, -15, 8.5, 4, 4, '#ffd166');
+    }
+    ctx.restore();
+
+    // 3. Always-Clear Picture Bow Depth Gauge (Shows 3 playful zones: Flash / Bouquet / Table Bonk!)
+    const gx = 755;
+    const gyTop = 278;
+    const gyH = 158;
+    const ratio = Math.max(0, Math.min(1, state.bowAngle / 1.38));
+    const gaugeAlpha = (state.isDragging || state.bowAngle > 0.05) ? 0.96 : 0.55;
+
+    ctx.save();
+    ctx.globalAlpha = gaugeAlpha;
+    roundRectPath(ctx, gx - 16, gyTop, 32, gyH, 16);
+    ctx.fillStyle = 'rgba(255,255,255,0.88)';
+    ctx.fill();
+
+    // Zone 1: Shallow -> Camera Flash
+    roundRectPath(ctx, gx - 11, gyTop + 5, 22, 52, 9);
+    ctx.fillStyle = (state.bowAngle >= 0.18 && state.bowAngle < 0.60) ? '#ffd166' : '#ffedb8';
+    ctx.fill();
+
+    // Zone 2: Sweet Spot -> Flower Bouquet!
+    roundRectPath(ctx, gx - 11, gyTop + 60, 22, 62, 9);
+    ctx.fillStyle = (state.bowAngle >= 0.60 && state.bowAngle < 1.24) ? '#ff5d8f' : '#ffc2d1';
+    ctx.fill();
+
+    // Zone 3: Too Deep -> Table Bonk Star!
+    roundRectPath(ctx, gx - 11, gyTop + 125, 22, 28, 9);
+    ctx.fillStyle = (state.bowAngle >= 1.24) ? '#ef233c' : '#ffb5a7';
+    ctx.fill();
+
+    drawStar(gx + 28, gyTop + 28, 10, 4, 6, '#fb8500');
+    drawBlossom(gx + 28, gyTop + 91, 12.5, '#ff4d6d');
+    drawStar(gx + 28, gyTop + 139, 11, 5, 5, '#e63946');
+
+    const knobY = gyTop + 10 + ratio * (gyH - 20);
+    ctx.fillStyle = '#fff';
+    ctx.strokeStyle = '#6f4518';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(gx, knobY, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // 4. Animated Hand Drag Hint before first interaction (Zero Text!)
+    if (!state.hasInteracted) {
+      const slide = (Math.sin(state.time * 3.2) + 1) * 0.5;
+      const hx = state.bearX + 78;
+      const hy = 245 + slide * 135;
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 6;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.moveTo(hx, 240);
+      ctx.lineTo(hx, 395);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.translate(hx, hy);
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = '#7f4f24';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath(); ctx.arc(0, 0, 18, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      roundRectPath(ctx, -20, -7, 16, 12, 6);
+      ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawEffectsAndParticles() {
+    // 1. Directional Camera Flash Beams & Halos (Makes chain flashes unmistakably dramatic!)
+    state.flashes.forEach(fl => {
+      ctx.save();
+      if (fl.showBeam) {
+        const bGrad = ctx.createLinearGradient(fl.x, fl.y, fl.tx, fl.ty);
+        if (fl.gentle > 0.55) {
+          bGrad.addColorStop(0, `rgba(255, 232, 195, ${fl.alpha * 0.42})`);
+          bGrad.addColorStop(1, 'rgba(255, 195, 215, 0)');
+        } else {
+          bGrad.addColorStop(0, `rgba(255, 255, 255, ${fl.alpha * 0.55})`);
+          bGrad.addColorStop(1, 'rgba(210, 245, 255, 0)');
+        }
+        ctx.fillStyle = bGrad;
+        ctx.beginPath();
+        ctx.moveTo(fl.x - 14, fl.y);
+        ctx.lineTo(fl.x + 14, fl.y);
+        ctx.lineTo(fl.tx + 75, fl.ty);
+        ctx.lineTo(fl.tx - 75, fl.ty);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      const grad = ctx.createRadialGradient(fl.x, fl.y, 4, fl.x, fl.y, fl.r);
+      if (fl.gentle > 0.55) {
+        grad.addColorStop(0, `rgba(255, 240, 210, ${fl.alpha * 0.9})`);
+        grad.addColorStop(0.5, `rgba(255, 185, 210, ${fl.alpha * 0.4})`);
+        grad.addColorStop(1, 'rgba(255, 185, 210, 0)');
+      } else {
+        grad.addColorStop(0, `rgba(255, 255, 255, ${fl.alpha * 0.98})`);
+        grad.addColorStop(0.5, `rgba(200, 242, 255, ${fl.alpha * 0.5})`);
+        grad.addColorStop(1, 'rgba(200, 242, 255, 0)');
+      }
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(fl.x, fl.y, fl.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 2. Comic Table Bonk Starburst Impact Ring!
+    state.impactBursts.forEach(ib => {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, ib.life);
+      drawStar(ib.x, ib.y, ib.r, ib.r * 0.48, 9, '#ffb703');
+      drawStar(ib.x, ib.y, ib.r * 0.68, ib.r * 0.32, 9, '#fff3b0', 0.3);
+      ctx.restore();
+    });
+
+    // 3. Flying Glossy Cartoon Tears (Scale HUGE as Head Bumps Stack Up!)
+    state.tears.forEach(tr => {
+      ctx.save();
+      ctx.translate(tr.x, tr.y);
+      ctx.rotate(Math.atan2(tr.vy, tr.vx) - Math.PI * 0.5);
+      ctx.fillStyle = '#00b4d8';
+      ctx.beginPath();
+      ctx.moveTo(0, -tr.r * 1.38);
+      ctx.quadraticCurveTo(tr.r, 0, tr.r * 0.86, tr.r * 0.55);
+      ctx.arc(0, tr.r * 0.45, tr.r * 0.86, 0, Math.PI);
+      ctx.quadraticCurveTo(-tr.r, 0, 0, -tr.r * 1.38);
+      ctx.fill();
+
+      ctx.fillStyle = '#90e0ef';
+      ctx.beginPath();
+      ctx.arc(0, tr.r * 0.42, tr.r * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(-tr.r * 0.26, tr.r * 0.32, tr.r * 0.26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 4. Floating Flower Petals
+    state.petals.forEach(pt => {
+      ctx.save();
+      ctx.translate(pt.x, pt.y);
+      ctx.rotate(pt.rot);
+      ctx.globalAlpha = Math.min(1, pt.life);
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pt.r, pt.r * 0.62, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+
+    // 5. Honest Shock Sweat Drops
+    state.shockDrops.forEach(sd => {
+      ctx.save();
+      ctx.translate(sd.x, sd.y);
+      ctx.globalAlpha = Math.max(0, sd.life);
+      ctx.fillStyle = '#90e0ef';
+      ctx.beginPath(); ctx.arc(0, 0, 8.5, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    });
+
+    // 6. Stage 4 Finale Confetti
+    if (state.stage === 4) {
+      state.confetti.forEach(c => {
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(c.rot);
+        ctx.fillStyle = c.color;
+        roundRectPath(ctx, -c.size * 0.5, -c.size * 0.3, c.size, c.size * 0.6, 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+  }
+
+  // =========================================================================
+  // Main Animation Loop (Clamped dt, Never Freezes)
+  // =========================================================================
+  let lastTime = performance.now();
+
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+
+    update(dt);
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+
+    ctx.translate(offsetX, offsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // 1. Full-Screen Conference Hall, Paintings, Spotlights & Collapsed Acorn Mound
+    drawBackground();
+
+    // 2. Back-Layer Spilled Acorns
+    acorns.forEach(a => {
+      if (a.layer === 'back') drawAcorn(a.x, a.y, a.r, a.rot, a.tone, state.stage === 4);
+    });
+
+    // 3. Bear Chair & Bear Torso (+ Head when upright)
+    drawBearChair();
+    drawBearUpperBody(false);
+
+    // 4. Press Table, Water Props & 10 Microphones
+    drawTableAndMics();
+
+    // 5. Bear Head & Paws Overlay when Bowing Forward Over / Slamming Onto the Table!
+    drawBearUpperBody(true);
+
+    // 6. Left & Right Forgiveness Bouquet Mountains
+    drawBouquetMountains();
+
+    // 7. Front-Layer Rolling Acorns
+    acorns.forEach(a => {
+      if (a.layer === 'front') drawAcorn(a.x, a.y, a.r, a.rot, a.tone, state.stage === 4);
+    });
+
+    // 8. All 14 Animal Reporters & 12 Chain-Flashing Cameras (Fully Visible!)
+    drawPressPit();
+
+    // 9. Ultra-Slim Edge Curtain Trim, Garlands & Compact Semi-Transparent Stage Pill
+    drawSlimEdgeTrimAndGarlands();
+
+    // 10. Interactive Picture Bubbles, Bow Gauge & Dramatic Flash/Bonk/Tear Effects
+    drawInteractiveBubblesAndGauge();
+    drawEffectsAndParticles();
+
+    ctx.restore();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
