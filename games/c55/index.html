@@ -1,0 +1,3520 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>空間の縫い目を引っ張って縮める</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f5efe6;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 2020 landscape friendly logical coordinates
+  const LOGICAL_W = 1280;
+  const LOGICAL_H = 900;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ww = window.innerWidth;
+    const wh = window.innerHeight;
+    canvas.width = Math.floor(ww * dpr);
+    canvas.height = Math.floor(wh * dpr);
+    viewScale = Math.min(ww / LOGICAL_W, wh / LOGICAL_H);
+    viewOffsetX = (ww - LOGICAL_W * viewScale) * 0.5;
+    viewOffsetY = (wh - LOGICAL_H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  function screenToLogical(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) * 0.5, Math.abs(h) * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // =========================================================================
+  // Procedural WebAudio Sound Engine (Gentle, Warm, Zero External Assets)
+  // =========================================================================
+  let audioCtx = null;
+  let soundEnabled = true;
+
+  function ensureAudio() {
+    if (!soundEnabled) return null;
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    } catch (e) {
+      audioCtx = null;
+    }
+    return audioCtx;
+  }
+
+  function playTone(freq, dur, type = 'sine', vol = 0.12, delay = 0, slideTo = null) {
+    const ac = ensureAudio();
+    if (!ac) return;
+    try {
+      const t0 = ac.currentTime + delay;
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideTo), t0 + dur);
+      }
+      gain.gain.setValueAtTime(0.001, t0);
+      gain.gain.linearRampToValueAtTime(vol, t0 + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.02);
+    } catch (e) {}
+  }
+
+  function playStitchTick(ratio) {
+    const base = 310 + ratio * 420;
+    playTone(base, 0.05, 'triangle', 0.065, 0, base * 1.14);
+  }
+
+  function playSnapClose() {
+    playTone(523.25, 0.11, 'triangle', 0.14, 0, 659.25);
+    playTone(783.99, 0.18, 'sine', 0.13, 0.05, 1046.5);
+  }
+
+  function playUnfoldOpen() {
+    playTone(560, 0.2, 'sine', 0.11, 0, 290);
+    playTone(430, 0.16, 'triangle', 0.08, 0.04, 320);
+  }
+
+  function playChainStep(stepIndex) {
+    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+    const f = notes[Math.min(stepIndex, notes.length - 1)];
+    playTone(f, 0.24, 'sine', 0.14, 0);
+    playTone(f * 1.5, 0.18, 'triangle', 0.07, 0.04);
+  }
+
+  function playCollectionFanfare() {
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((n, idx) => {
+      playTone(n, 0.25, 'triangle', 0.13, idx * 0.07);
+      playTone(n * 2, 0.2, 'sine', 0.05, idx * 0.07 + 0.02);
+    });
+  }
+
+  function playYarnPop() {
+    playTone(440, 0.09, 'sine', 0.1, 0, 690);
+  }
+
+  function playTapBounce() {
+    playTone(490, 0.11, 'sine', 0.11, 0, 630);
+  }
+
+  // =========================================================================
+  // Stage & Content Definitions
+  // Fast progression for short play sessions (~30s reaches all 4 stages!):
+  // - Stage 0 (Morning Living): Open at 0
+  // - Stage 1 (Noon Kitchen): Unlocks at 1 badge (1st seam closed!)
+  // - Stage 2 (Evening Garden): Unlocks at 2 badges
+  // - Stage 3 (Night Starry Room): Unlocks at 3 badges
+  // - 5th Bonus Item (+ 4th seam!) in each room unlocks at 2, 4, 6, 8 badges!
+  // Plus automatic time cycle advances stages every 9s when idle or after full chain!
+  //
+  // Counts:
+  // - 20 Connectable Objects (>=15): 5 per stage, drawn HUGE (1.42x)
+  // - 12 Furniture (>=10): 3 per stage
+  // - 20 Decorations (>=15): 5 per stage
+  // - 3 to 4 Seams per stage (>=3)
+  // - 2+ Accumulations: Rectangular Illustrated Combo Cards + Colorful Yarn Balls
+  // =========================================================================
+  const STAGE_DEFS = [
+    {
+      id: 0,
+      key: 'morning',
+      unlockAt: 0,
+      extraUnlockAt: 2,
+      wallTop: '#fff8e8',
+      wallBottom: '#fde8c4',
+      floorTop: '#e3b882',
+      floorBottom: '#cb9b61',
+      trimColor: '#ffffff',
+      outerBg: '#e4f1f6',
+      barBg: '#fffdf7',
+      seamColors: ['#ff6b81', '#38b6ff', '#6bcf7f', '#ffa93a'],
+      baseItems: ['fridge', 'tv', 'fan', 'fishbowl'],
+      extraItem: 'toyTrain'
+    },
+    {
+      id: 1,
+      key: 'noon',
+      unlockAt: 1,
+      extraUnlockAt: 4,
+      wallTop: '#eefcf3',
+      wallBottom: '#cff3dd',
+      floorTop: '#eac6a0',
+      floorBottom: '#d5a577',
+      trimColor: '#ffffff',
+      outerBg: '#e5f5ea',
+      barBg: '#fffef8',
+      seamColors: ['#ff8c42', '#f26487', '#3ec1c9', '#9b72f2'],
+      baseItems: ['toaster', 'honeyJar', 'pancake', 'milkPitcher'],
+      extraItem: 'fruitBasket'
+    },
+    {
+      id: 2,
+      key: 'evening',
+      unlockAt: 2,
+      extraUnlockAt: 6,
+      wallTop: '#ffd9b3',
+      wallBottom: '#ffb38a',
+      floorTop: '#a3ca6d',
+      floorBottom: '#7ea84a',
+      trimColor: '#fff6ea',
+      outerBg: '#fbe6dc',
+      barBg: '#fffaf3',
+      seamColors: ['#ff6363', '#ffbe3d', '#54c989', '#6e9fff'],
+      baseItems: ['wateringCan', 'tulipPot', 'bubbleMaker', 'sandCastle'],
+      extraItem: 'pinwheel'
+    },
+    {
+      id: 3,
+      key: 'night',
+      unlockAt: 3,
+      extraUnlockAt: 8,
+      wallTop: '#2c3569',
+      wallBottom: '#414887',
+      floorTop: '#665787',
+      floorBottom: '#4d3f6b',
+      trimColor: '#d5d1f5',
+      outerBg: '#dce1f7',
+      barBg: '#f6f7ff',
+      seamColors: ['#ffd166', '#6eeb90', '#ff85a6', '#5eead4'],
+      baseItems: ['lantern', 'telescope', 'musicBox', 'cloudPillow'],
+      extraItem: 'planetarium'
+    }
+  ];
+
+  // 20 Illustrated Combination Cards
+  const COLLECTION_DEFS = [
+    // Morning (0..4)
+    { id: 'c0', stage: 0, left: 'fridge', right: 'tv', flyKind: 'ice', isMega: false, bg: '#d6f4ff', border: '#5ec8f8' },
+    { id: 'c1', stage: 0, left: 'tv', right: 'fan', flyKind: 'snowCrystal', isMega: false, bg: '#e3fae8', border: '#6ed487' },
+    { id: 'c2', stage: 0, left: 'fan', right: 'fishbowl', flyKind: 'rainbowWind', isMega: false, bg: '#dff1ff', border: '#70b5f9' },
+    { id: 'c3', stage: 0, left: 'fridge', right: 'fishbowl', flyKind: 'snowCrystal', isMega: true, bg: '#fff2c2', border: '#ffb703' },
+    { id: 'c4', stage: 0, left: 'fishbowl', right: 'toyTrain', flyKind: 'magicBubble', isMega: false, bg: '#ffe3ee', border: '#ff85a6' },
+    // Noon (5..9)
+    { id: 'c5', stage: 1, left: 'toaster', right: 'honeyJar', flyKind: 'toast', isMega: false, bg: '#fff3cc', border: '#ffad33' },
+    { id: 'c6', stage: 1, left: 'honeyJar', right: 'pancake', flyKind: 'honeyToast', isMega: false, bg: '#ffe9cc', border: '#fb8500' },
+    { id: 'c7', stage: 1, left: 'pancake', right: 'milkPitcher', flyKind: 'sweetHeart', isMega: false, bg: '#ffe5ef', border: '#ff7597' },
+    { id: 'c8', stage: 1, left: 'toaster', right: 'milkPitcher', flyKind: 'honeyToast', isMega: true, bg: '#fff0bd', border: '#ffb703' },
+    { id: 'c9', stage: 1, left: 'milkPitcher', right: 'fruitBasket', flyKind: 'whipCream', isMega: false, bg: '#e6ffe9', border: '#67ce7b' },
+    // Evening (10..14)
+    { id: 'c10', stage: 2, left: 'wateringCan', right: 'tulipPot', flyKind: 'waterDrops', isMega: false, bg: '#ffe5ee', border: '#ff7a9e' },
+    { id: 'c11', stage: 2, left: 'tulipPot', right: 'bubbleMaker', flyKind: 'flowerButterfly', isMega: false, bg: '#e4fbff', border: '#4cc9f0' },
+    { id: 'c12', stage: 2, left: 'bubbleMaker', right: 'sandCastle', flyKind: 'flowerBubble', isMega: false, bg: '#fff4d4', border: '#f4a261' },
+    { id: 'c13', stage: 2, left: 'wateringCan', right: 'sandCastle', flyKind: 'flowerButterfly', isMega: true, bg: '#fff0c4', border: '#ffb703' },
+    { id: 'c14', stage: 2, left: 'sandCastle', right: 'pinwheel', flyKind: 'fountainSparkle', isMega: false, bg: '#e8f7ff', border: '#66a8ff' },
+    // Night (15..19)
+    { id: 'c15', stage: 3, left: 'lantern', right: 'telescope', flyKind: 'lightOrb', isMega: false, bg: '#e6e8ff', border: '#848df2' },
+    { id: 'c16', stage: 3, left: 'telescope', right: 'musicBox', flyKind: 'shootingStar', isMega: false, bg: '#efe4ff', border: '#b17df7' },
+    { id: 'c17', stage: 3, left: 'musicBox', right: 'cloudPillow', flyKind: 'melodyNotes', isMega: false, bg: '#e2f2ff', border: '#6ab7f7' },
+    { id: 'c18', stage: 3, left: 'lantern', right: 'cloudPillow', flyKind: 'shootingStar', isMega: true, bg: '#fff1c7', border: '#ffb703' },
+    { id: 'c19', stage: 3, left: 'cloudPillow', right: 'planetarium', flyKind: 'dreamSheep', isMega: false, bg: '#dffaf5', border: '#4fd1c5' }
+  ];
+
+  // =========================================================================
+  // Dynamic State
+  // =========================================================================
+  let currentStageIdx = 0;
+  let stageTransitionAlpha = 0;
+  let globalTime = 0;
+  let idleSeconds = 0;
+  let autoCycleTimer = 0;
+  const AUTO_STAGE_INTERVAL = 9.5; // Fast enough so ~30s play/watch sees all 4 time stages!
+  let stageCompleteAdvanceTimer = 0; // Auto advances nicely after all seams in a room are closed!
+
+  let helperButterfly = { active: false, x: -60, y: 380, targetSeam: -1, phase: 0 };
+  let firstFoldDone = false;
+
+  const stageStates = STAGE_DEFS.map((def) => {
+    const seams = [0, 1, 2, 3].map((idx) => ({
+      index: idx,
+      fold: 0,
+      targetFold: null,
+      isClosed: false,
+      color: def.seamColors[idx],
+      pulse: idx * 1.3,
+      repeatTimer: 0
+    }));
+    const items = [...def.baseItems, def.extraItem].map((type) => ({
+      type,
+      bounce: 0,
+      excitedTimer: 0,
+      poweredLevel: 0,
+      tapAnim: 0,
+      hasIceHat: false,
+      hasHoneyCoat: false,
+      hasCreamTop: false
+    }));
+    return {
+      unlockedByTime: def.id === 0,
+      extraAddedAnnounced: false,
+      seams,
+      items
+    };
+  });
+
+  // Accumulations (2+ distinct types)
+  // 1) Collected Combination Picture Cards (NO empty dotted placeholder circles!)
+  const unlockedCollections = new Set();
+  const collectionOrder = [];
+  let popupBadge = null;
+  let galleryOpen = false;
+
+  // 2) Colorful Yarn Balls accumulated in woven basket
+  let totalYarnCount = 0;
+  const basketYarns = [];
+  const flyingYarns = [];
+
+  // Chain Projectiles, Particles & Flying Cards
+  const projectiles = [];
+  const particles = [];
+  const flyingCards = [];
+  const roomEffects = {
+    rainbowTimer: 0,
+    auroraTimer: 0
+  };
+
+  // Initial starter yarn ball in basket so basket visually communicates yarn storage immediately
+  basketYarns.push({
+    x: 1120,
+    y: 868,
+    baseY: 868,
+    vy: 0,
+    color: '#ff7b89',
+    r: 14,
+    rot: 0.4
+  });
+
+  // Pre- trigger a tiny welcome sparkle on start
+  function isStageUnlocked(idx) {
+    return unlockedCollections.size >= STAGE_DEFS[idx].unlockAt || stageStates[idx].unlockedByTime;
+  }
+
+  function isExtraItemUnlocked(idx) {
+    return unlockedCollections.size >= STAGE_DEFS[idx].extraUnlockAt;
+  }
+
+  function getActiveItemCount(stageIdx) {
+    return isExtraItemUnlocked(stageIdx) ? 5 : 4;
+  }
+
+  function getActiveSeamCount(stageIdx) {
+    return getActiveItemCount(stageIdx) - 1;
+  }
+
+  // =========================================================================
+  // Tall Room Layout (Slim Bright Top & Bottom Strips -> Huge Playable Room!)
+  // =========================================================================
+  const ROOM_TOP = 68;
+  const WALL_BOTTOM = 602;
+  const FLOOR_BOTTOM = 804;
+  const OBJECT_BASE_Y = 720;
+  const SEAM_HANDLE_Y = 440;
+
+  function computeRoomLayout(stageIdx) {
+    const itemCount = getActiveItemCount(stageIdx);
+    const seamCount = itemCount - 1;
+    const st = stageStates[stageIdx];
+
+    // Wider item zones so huge objects touch right next to each other when seam closes!
+    const itemW = itemCount === 4 ? 174 : 150;
+    const seamMaxW = itemCount === 4 ? 178 : 122;
+    const seamMinW = 4;
+
+    const seamWidths = [];
+    let totalW = itemCount * itemW;
+    for (let i = 0; i < seamCount; i++) {
+      const f = st.seams[i].fold;
+      const w = seamMaxW * (1 - f) + seamMinW * f;
+      seamWidths.push(w);
+      totalW += w;
+    }
+
+    const startX = (LOGICAL_W - totalW) * 0.5;
+    const itemBoxes = [];
+    const seamBoxes = [];
+    let cursorX = startX;
+
+    for (let i = 0; i < itemCount; i++) {
+      itemBoxes.push({
+        index: i,
+        x: cursorX,
+        w: itemW,
+        cx: cursorX + itemW * 0.5
+      });
+      cursorX += itemW;
+      if (i < seamCount) {
+        const sw = seamWidths[i];
+        seamBoxes.push({
+          index: i,
+          x: cursorX,
+          w: sw,
+          maxW: seamMaxW,
+          cx: cursorX + sw * 0.5,
+          fold: st.seams[i].fold
+        });
+        cursorX += sw;
+      }
+    }
+
+    return {
+      startX,
+      endX: cursorX,
+      totalW,
+      itemW,
+      seamMaxW,
+      itemBoxes,
+      seamBoxes
+    };
+  }
+
+  // =========================================================================
+  // Chain Reaction & Accumulation Logic
+  // =========================================================================
+  function addYarnBall(fromX, fromY, color) {
+    totalYarnCount++;
+    playYarnPop();
+    // Add 2 yarn balls per closed seam so yarn pile builds satisfyingly fast!
+    for (let n = 0; n < 2; n++) {
+      const targetSlot = basketYarns.length + flyingYarns.length;
+      const col = targetSlot % 6;
+      const row = Math.floor(targetSlot / 6);
+      const destX = 1078 + col * 26 + (row % 2) * 7 + (Math.random() - 0.5) * 5;
+      const destY = 868 - Math.min(row, 3) * 15 - Math.random() * 4;
+
+      flyingYarns.push({
+        sx: fromX + (n - 0.5) * 18,
+        sy: fromY,
+        tx: destX,
+        ty: destY,
+        t: -n * 0.12,
+        color,
+        radius: 13 + ((totalYarnCount + n) % 3) * 1.5
+      });
+    }
+  }
+
+  function unlockCollection(colId, originX, originY) {
+    if (unlockedCollections.has(colId)) return;
+    const prevCount = unlockedCollections.size;
+    unlockedCollections.add(colId);
+    collectionOrder.push(colId);
+
+    const def = COLLECTION_DEFS.find((c) => c.id === colId);
+    if (!def) return;
+
+    playCollectionFanfare();
+
+    // Destination X in bottom growing collection tray
+    const cardIdx = Math.min(collectionOrder.length - 1, 10);
+    const destX = 80 + cardIdx * 82;
+    const destY = 852;
+
+    flyingCards.push({
+      def,
+      sx: originX,
+      sy: originY,
+      tx: destX,
+      ty: destY,
+      t: 0
+    });
+
+    popupBadge = {
+      def,
+      timer: 1.85,
+      scale: 0.15
+    };
+
+    for (let i = 0; i < 20; i++) {
+      const ang = (Math.PI * 2 * i) / 20;
+      const spd = 95 + Math.random() * 140;
+      particles.push({
+        kind: 'star',
+        x: originX,
+        y: originY,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 40,
+        size: 8 + Math.random() * 6,
+        color: ['#ffb703', '#ff6b81', '#52b788', '#38b6ff'][i % 4],
+        life: 1.0,
+        maxLife: 1.0
+      });
+    }
+
+    const newCount = unlockedCollections.size;
+    STAGE_DEFS.forEach((sDef, sIdx) => {
+      if (prevCount < sDef.unlockAt && newCount >= sDef.unlockAt) {
+        stageStates[sIdx].unlockedByTime = true;
+        spawnUnlockBurst(76 + sIdx * 88, 34);
+      }
+      if (prevCount < sDef.extraUnlockAt && newCount >= sDef.extraUnlockAt) {
+        stageStates[sIdx].extraAddedAnnounced = true;
+        if (sIdx === currentStageIdx) {
+          spawnUnlockBurst(1130, 520);
+        }
+      }
+    });
+  }
+
+  function spawnUnlockBurst(x, y) {
+    for (let i = 0; i < 24; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 65 + Math.random() * 170;
+      particles.push({
+        kind: 'confetti',
+        x,
+        y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 55,
+        size: 7 + Math.random() * 6,
+        color: ['#ff6b6b', '#ffd93d', '#6bcb77', '#4d96ff', '#f472b6'][i % 5],
+        life: 1.2,
+        maxLife: 1.2
+      });
+    }
+  }
+
+  function checkCollectionForChain(stageIdx, startIdx, endIdx) {
+    const st = stageStates[stageIdx];
+    for (let i = startIdx; i < endIdx; i++) {
+      const leftType = st.items[i].type;
+      const rightType = st.items[i + 1].type;
+      const match = COLLECTION_DEFS.find(
+        (c) => c.stage === stageIdx && !c.isMega && c.left === leftType && c.right === rightType
+      );
+      if (match) {
+        const layout = computeRoomLayout(stageIdx);
+        const midX = (layout.itemBoxes[i].cx + layout.itemBoxes[i + 1].cx) * 0.5;
+        unlockCollection(match.id, midX, 500);
+      }
+    }
+    if (startIdx === 0 && endIdx >= 3) {
+      const mega = COLLECTION_DEFS.find((c) => c.stage === stageIdx && c.isMega);
+      if (mega) {
+        unlockCollection(mega.id, LOGICAL_W * 0.5, 450);
+      }
+    }
+  }
+
+  function triggerConnectedChain(stageIdx, pivotSeamIdx, isInitialSnap = false) {
+    const st = stageStates[stageIdx];
+    const seamCount = getActiveSeamCount(stageIdx);
+
+    let startIdx = pivotSeamIdx;
+    while (startIdx > 0 && st.seams[startIdx - 1].isClosed) {
+      startIdx--;
+    }
+    let endIdx = pivotSeamIdx + 1;
+    while (endIdx < seamCount && st.seams[endIdx].isClosed) {
+      endIdx++;
+    }
+
+    if (endIdx <= startIdx) return;
+
+    for (let i = startIdx; i <= endIdx; i++) {
+      st.items[i].bounce = 1.0;
+    }
+
+    if (isInitialSnap) {
+      checkCollectionForChain(stageIdx, startIdx, endIdx);
+
+      // Check if ALL seams in this stage are now closed -> schedule smooth automatic transition to next stage so child experiences Morning->Noon->Evening->Night effortlessly!
+      let allClosed = true;
+      for (let s = 0; s < seamCount; s++) {
+        if (!st.seams[s].isClosed) allClosed = false;
+      }
+      if (allClosed) {
+        stageCompleteAdvanceTimer = 4.2;
+      }
+    }
+
+    spawnRelayProjectile(stageIdx, startIdx, endIdx, 1);
+  }
+
+  function getProjectileVisual(leftType, chainLevel) {
+    const upgraded = chainLevel >= 2;
+    switch (leftType) {
+      case 'fridge': return { kind: 'ice', upgraded };
+      case 'tv': return { kind: 'snowCrystal', upgraded };
+      case 'fan': return { kind: upgraded ? 'rainbowWind' : 'breeze', upgraded };
+      case 'fishbowl': return { kind: 'magicBubble', upgraded };
+      case 'toaster': return { kind: 'toast', upgraded };
+      case 'honeyJar': return { kind: upgraded ? 'honeyToast' : 'honeyDrop', upgraded };
+      case 'pancake': return { kind: 'sweetHeart', upgraded };
+      case 'milkPitcher': return { kind: 'whipCream', upgraded };
+      case 'wateringCan': return { kind: 'waterDrops', upgraded };
+      case 'tulipPot': return { kind: upgraded ? 'flowerButterfly' : 'petal', upgraded };
+      case 'bubbleMaker': return { kind: 'flowerBubble', upgraded };
+      case 'sandCastle': return { kind: 'fountainSparkle', upgraded };
+      case 'lantern': return { kind: 'lightOrb', upgraded };
+      case 'telescope': return { kind: upgraded ? 'shootingStar' : 'starDust', upgraded };
+      case 'musicBox': return { kind: 'melodyNotes', upgraded };
+      case 'cloudPillow': return { kind: 'dreamSheep', upgraded };
+      default: return { kind: 'starDust', upgraded };
+    }
+  }
+
+  // Exact mouth/screen coordinates so contents visibly fly FROM inside left object INTO right object!
+  function getObjectAnchorOffset(type, isSource) {
+    switch (type) {
+      case 'fridge': return { dx: 18, dy: -158 }; // Upper freezer door opens & shoots ice cubes!
+      case 'tv': return isSource ? { dx: 12, dy: -124 } : { dx: -8, dy: -120 }; // Right onto Penguin inside TV screen!
+      case 'fan': return { dx: 0, dy: -138 }; // Spinning fan blades
+      case 'fishbowl': return { dx: 0, dy: -125 }; // Goldfish in bowl
+      case 'toyTrain': return { dx: 24, dy: -130 }; // Train chimney
+      case 'toaster': return { dx: 0, dy: -155 }; // Pop-up bread slot
+      case 'honeyJar': return { dx: 0, dy: -145 }; // Open honey pot top
+      case 'pancake': return { dx: 0, dy: -118 }; // Top of pancake stack
+      case 'milkPitcher': return isSource ? { dx: -6, dy: -128 } : { dx: 34, dy: -110 };
+      case 'fruitBasket': return { dx: 0, dy: -108 };
+      case 'wateringCan': return { dx: 64, dy: -105 }; // Watering can spout!
+      case 'tulipPot': return { dx: 0, dy: -148 }; // Blooming tulips
+      case 'bubbleMaker': return { dx: 0, dy: -75 }; // Frog bubble mouth
+      case 'sandCastle': return { dx: 0, dy: -136 }; // Castle tower top
+      case 'pinwheel': return { dx: 0, dy: -148 }; // Pinwheel center
+      case 'lantern': return { dx: 0, dy: -100 };
+      case 'telescope': return { dx: 36, dy: -124 }; // Telescope lens
+      case 'musicBox': return { dx: 0, dy: -112 }; // Spinning ballerina star
+      case 'cloudPillow': return { dx: 0, dy: -74 };
+      case 'planetarium': return { dx: 0, dy: -98 };
+      default: return { dx: 0, dy: -110 };
+    }
+  }
+
+  function spawnRelayProjectile(stageIdx, fromIdx, finalEndIdx, chainLevel) {
+    if (stageIdx !== currentStageIdx) return;
+    const st = stageStates[stageIdx];
+    const layout = computeRoomLayout(stageIdx);
+    if (!layout.itemBoxes[fromIdx] || !layout.itemBoxes[fromIdx + 1]) return;
+
+    const fromBox = layout.itemBoxes[fromIdx];
+    const toBox = layout.itemBoxes[fromIdx + 1];
+    const leftItem = st.items[fromIdx];
+    const rightItem = st.items[fromIdx + 1];
+
+    leftItem.bounce = 1.05;
+    leftItem.excitedTimer = 2.4;
+
+    playChainStep(chainLevel - 1);
+
+    const srcOff = getObjectAnchorOffset(leftItem.type, true);
+    const dstOff = getObjectAnchorOffset(rightItem.type, false);
+
+    const vis = getProjectileVisual(leftItem.type, chainLevel);
+    projectiles.push({
+      stageIdx,
+      fromIdx,
+      toIdx: fromIdx + 1,
+      finalEndIdx,
+      chainLevel,
+      kind: vis.kind,
+      upgraded: vis.upgraded,
+      sx: fromBox.cx + srcOff.dx,
+      sy: OBJECT_BASE_Y + srcOff.dy,
+      tx: toBox.cx + dstOff.dx,
+      ty: OBJECT_BASE_Y + dstOff.dy,
+      t: 0,
+      duration: 0.68, // Deliberate, crystal-clear arc so 5yo eyes clearly follow the ice flying into the penguin!
+      trail: []
+    });
+  }
+
+  function onProjectileArrived(p) {
+    if (p.stageIdx !== currentStageIdx) return;
+    const st = stageStates[p.stageIdx];
+    const targetItem = st.items[p.toIdx];
+    if (!targetItem) return;
+
+    targetItem.bounce = 1.25;
+    targetItem.excitedTimer = 4.2;
+    targetItem.poweredLevel = p.chainLevel;
+
+    if (targetItem.type === 'tv' && p.kind === 'ice') targetItem.hasIceHat = true;
+    if (targetItem.type === 'pancake') targetItem.hasHoneyCoat = true;
+    if (targetItem.type === 'fruitBasket') targetItem.hasCreamTop = true;
+
+    spawnArrivalEffects(targetItem.type, p.tx, p.ty, p.chainLevel >= 2);
+
+    if (p.toIdx < p.finalEndIdx && st.seams[p.toIdx] && st.seams[p.toIdx].isClosed) {
+      spawnRelayProjectile(p.stageIdx, p.toIdx, p.finalEndIdx, p.chainLevel + 1);
+    }
+  }
+
+  function spawnArrivalEffects(targetType, cx, cy, isMega) {
+    const count = isMega ? 16 : 10;
+    if (targetType === 'tv') {
+      // Splash of icy snow crystals around penguin!
+      for (let i = 0; i < 12; i++) {
+        const ang = (Math.PI * 2 * i) / 12;
+        particles.push({
+          kind: 'iceCubeMini',
+          x: cx,
+          y: cy,
+          vx: Math.cos(ang) * (55 + Math.random() * 65),
+          vy: Math.sin(ang) * (55 + Math.random() * 65) - 35,
+          size: 11 + Math.random() * 5,
+          color: '#caf0f8',
+          life: 1.1,
+          maxLife: 1.1
+        });
+      }
+    } else if (targetType === 'fishbowl' || targetType === 'bubbleMaker') {
+      for (let i = 0; i < count; i++) {
+        particles.push({
+          kind: 'bubble',
+          x: cx + (Math.random() - 0.5) * 55,
+          y: cy,
+          vx: (Math.random() - 0.5) * 95,
+          vy: -65 - Math.random() * 100,
+          size: 14 + Math.random() * 16,
+          color: isMega ? '#ffe066' : '#90e0ef',
+          snowInside: isMega && targetType === 'fishbowl',
+          flowerInside: targetType === 'bubbleMaker',
+          life: 2.5,
+          maxLife: 2.5
+        });
+      }
+    } else if (targetType === 'toyTrain') {
+      for (let i = 0; i < 14; i++) {
+        particles.push({
+          kind: 'bubble',
+          x: cx,
+          y: cy - 10,
+          vx: (Math.random() - 0.3) * 120,
+          vy: -75 - Math.random() * 85,
+          size: 13 + Math.random() * 13,
+          color: '#ffd166',
+          snowInside: false,
+          flowerInside: false,
+          life: 2.2,
+          maxLife: 2.2
+        });
+      }
+    } else if (targetType === 'pinwheel') {
+      roomEffects.rainbowTimer = 5.5;
+      spawnUnlockBurst(cx, cy);
+    } else if (targetType === 'planetarium') {
+      roomEffects.auroraTimer = 5.8;
+      spawnUnlockBurst(cx, cy);
+    } else if (targetType === 'cloudPillow') {
+      for (let i = 0; i < 3; i++) {
+        particles.push({
+          kind: 'sheep',
+          x: cx + (i - 1) * 38,
+          y: cy,
+          vx: (i - 1) * 32,
+          vy: -75 - i * 14,
+          size: 24,
+          color: '#ffffff',
+          life: 2.5,
+          maxLife: 2.5
+        });
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const ang = (Math.PI * 2 * i) / count;
+        const spd = 55 + Math.random() * 90;
+        particles.push({
+          kind: targetType === 'pancake' || targetType === 'milkPitcher' ? 'heart' : 'star',
+          x: cx,
+          y: cy,
+          vx: Math.cos(ang) * spd,
+          vy: Math.sin(ang) * spd - 45,
+          size: 8 + Math.random() * 6,
+          color: isMega ? '#ffb703' : '#ff7597',
+          life: 1.05,
+          maxLife: 1.05
+        });
+      }
+    }
+  }
+
+  function closeSeamComplete(stageIdx, seamIdx) {
+    const st = stageStates[stageIdx];
+    const seam = st.seams[seamIdx];
+    const wasClosed = seam.isClosed;
+    seam.fold = 1;
+    seam.targetFold = null;
+    seam.isClosed = true;
+    seam.repeatTimer = 3.2;
+    firstFoldDone = true;
+
+    if (!wasClosed) {
+      playSnapClose();
+      const layout = computeRoomLayout(stageIdx);
+      const sb = layout.seamBoxes[seamIdx];
+      const fx = sb ? sb.cx : LOGICAL_W * 0.5;
+      addYarnBall(fx, SEAM_HANDLE_Y, seam.color);
+      triggerConnectedChain(stageIdx, seamIdx, true);
+    }
+  }
+
+  function openSeamComplete(stageIdx, seamIdx) {
+    const st = stageStates[stageIdx];
+    const seam = st.seams[seamIdx];
+    seam.isClosed = false;
+    seam.targetFold = 0;
+    stageCompleteAdvanceTimer = 0;
+    playUnfoldOpen();
+  }
+
+  function unfoldAllCurrentStage() {
+    const st = stageStates[currentStageIdx];
+    const seamCount = getActiveSeamCount(currentStageIdx);
+    let anyMoved = false;
+    for (let i = 0; i < seamCount; i++) {
+      if (st.seams[i].fold > 0.02) {
+        st.seams[i].isClosed = false;
+        st.seams[i].targetFold = 0;
+        anyMoved = true;
+      }
+    }
+    stageCompleteAdvanceTimer = 0;
+    if (anyMoved) playUnfoldOpen();
+    else playTapBounce();
+  }
+
+  function switchStage(newIdx) {
+    if (newIdx === currentStageIdx || newIdx < 0 || newIdx >= STAGE_DEFS.length) return;
+    currentStageIdx = newIdx;
+    stageStates[newIdx].unlockedByTime = true;
+    stageTransitionAlpha = 1.0;
+    stageCompleteAdvanceTimer = 0;
+    projectiles.length = 0;
+    roomEffects.rainbowTimer = 0;
+    roomEffects.auroraTimer = 0;
+    playTapBounce();
+  }
+
+  // =========================================================================
+  // Touch & Drag Input Handling
+  // =========================================================================
+  let dragState = null;
+
+  function handlePointerDown(e) {
+    ensureAudio();
+    idleSeconds = 0;
+    autoCycleTimer = 0;
+    helperButterfly.active = false;
+
+    const pt = screenToLogical(e.clientX, e.clientY);
+
+    // 1. Gallery Modal
+    if (galleryOpen) {
+      for (let i = 0; i < COLLECTION_DEFS.length; i++) {
+        const col = i % 5;
+        const row = Math.floor(i / 5);
+        const cx = 290 + col * 175;
+        const cy = 225 + row * 145;
+        if (Math.abs(pt.x - cx) < 76 && Math.abs(pt.y - cy) < 58) {
+          const def = COLLECTION_DEFS[i];
+          if (unlockedCollections.has(def.id)) {
+            popupBadge = { def, timer: 2.2, scale: 0.2 };
+            galleryOpen = false;
+            playTapBounce();
+            return;
+          }
+        }
+      }
+      galleryOpen = false;
+      playTapBounce();
+      return;
+    }
+
+    // 2. Center Popup Badge dismiss
+    if (popupBadge && popupBadge.timer > 0) {
+      if (Math.hypot(pt.x - LOGICAL_W * 0.5, pt.y - 430) < 175) {
+        popupBadge = null;
+        playTapBounce();
+        return;
+      }
+    }
+
+    // 3. Slim Top Bar (y < 68)
+    if (pt.y < ROOM_TOP) {
+      for (let i = 0; i < 4; i++) {
+        const tx = 76 + i * 88;
+        const ty = 34;
+        if (Math.hypot(pt.x - tx, pt.y - ty) < 38) {
+          // Allow switching immediately or unlocking on tap if unlocked
+          if (isStageUnlocked(i)) {
+            switchStage(i);
+          } else {
+            // Even if tapped early, give a gentle bounce hint
+            playTone(300, 0.09, 'sine', 0.08, 0, 260);
+          }
+          return;
+        }
+      }
+      // Unfold-All button
+      if (Math.hypot(pt.x - 1126, pt.y - 34) < 34) {
+        unfoldAllCurrentStage();
+        return;
+      }
+      // Sound toggle button
+      if (Math.hypot(pt.x - 1218, pt.y - 34) < 32) {
+        soundEnabled = !soundEnabled;
+        if (soundEnabled) playTapBounce();
+        return;
+      }
+      return;
+    }
+
+    // 4. Slim Bottom Bar (y > 804)
+    if (pt.y > FLOOR_BOTTOM) {
+      // Picture Book button
+      if (Math.hypot(pt.x - 994, pt.y - 852) < 40) {
+        galleryOpen = true;
+        playTapBounce();
+        return;
+      }
+      // Tapping any collected Combination Card in the bottom shelf shows it big!
+      const visibleCount = Math.min(collectionOrder.length, 11);
+      for (let i = 0; i < visibleCount; i++) {
+        const cardX = 80 + i * 82;
+        const cardY = 852;
+        if (Math.abs(pt.x - cardX) < 38 && Math.abs(pt.y - cardY) < 36) {
+          const colId = collectionOrder[i];
+          const def = COLLECTION_DEFS.find((c) => c.id === colId);
+          if (def) {
+            popupBadge = { def, timer: 2.3, scale: 0.2 };
+            playTapBounce();
+          }
+          return;
+        }
+      }
+      // Tapping Yarn Basket bounces all yarn balls playfully!
+      if (pt.x > 1042 && pt.x < 1272) {
+        playCollectionFanfare();
+        spawnUnlockBurst(1155, 845);
+        basketYarns.forEach((by) => {
+          by.vy = -130 - Math.random() * 100;
+        });
+        return;
+      }
+      return;
+    }
+
+    // 5. Room Area: Seam Handles & Seam Zones FIRST (huge forgiving touch zone)
+    if (!dragState) {
+      const layout = computeRoomLayout(currentStageIdx);
+      const st = stageStates[currentStageIdx];
+      let bestSeam = -1;
+      let bestDist = 9999;
+
+      for (let i = 0; i < layout.seamBoxes.length; i++) {
+        const sb = layout.seamBoxes[i];
+        const handleDist = Math.hypot(pt.x - sb.cx, pt.y - SEAM_HANDLE_Y);
+        const inStrip =
+          pt.y >= ROOM_TOP &&
+          pt.y <= FLOOR_BOTTOM &&
+          pt.x >= sb.x - 36 &&
+          pt.x <= sb.x + sb.w + 36;
+
+        if (handleDist < 76 || inStrip) {
+          const score = Math.abs(pt.x - sb.cx);
+          if (score < bestDist) {
+            bestDist = score;
+            bestSeam = i;
+          }
+        }
+      }
+
+      if (bestSeam !== -1) {
+        const seam = st.seams[bestSeam];
+        seam.targetFold = null;
+        stageCompleteAdvanceTimer = 0;
+        dragState = {
+          pointerId: e.pointerId,
+          seamIdx: bestSeam,
+          startX: pt.x,
+          startY: pt.y,
+          initialFold: seam.fold,
+          dirX: 0,
+          dirY: 0,
+          dirLocked: false,
+          movedDist: 0,
+          lastTickFold: seam.fold
+        };
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch (err) {}
+        return;
+      }
+
+      // 6. Tapping on any Object bounces it & fires connected chain immediately!
+      for (let i = 0; i < layout.itemBoxes.length; i++) {
+        const ib = layout.itemBoxes[i];
+        if (pt.x >= ib.x && pt.x <= ib.x + ib.w && pt.y >= 420 && pt.y <= 780) {
+          const item = st.items[i];
+          item.bounce = 1.15;
+          item.tapAnim = 1.0;
+          item.excitedTimer = Math.max(item.excitedTimer, 2.2);
+          playTapBounce();
+          spawnArrivalEffects(item.type, ib.cx, 560, false);
+
+          if (i < layout.seamBoxes.length && st.seams[i].isClosed) {
+            triggerConnectedChain(currentStageIdx, i, false);
+          } else if (i > 0 && st.seams[i - 1].isClosed) {
+            triggerConnectedChain(currentStageIdx, i - 1, false);
+          }
+          return;
+        }
+      }
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    idleSeconds = 0;
+    const pt = screenToLogical(e.clientX, e.clientY);
+    const dx = pt.x - dragState.startX;
+    const dy = pt.y - dragState.startY;
+    const dist = Math.hypot(dx, dy);
+    dragState.movedDist = Math.max(dragState.movedDist, dist);
+
+    const st = stageStates[currentStageIdx];
+    const seam = st.seams[dragState.seamIdx];
+    if (!seam) return;
+
+    if (!dragState.dirLocked && dist > 8) {
+      dragState.dirX = dx / dist;
+      dragState.dirY = dy / dist;
+      dragState.dirLocked = true;
+    }
+
+    if (dragState.dirLocked) {
+      const proj = dx * dragState.dirX + dy * dragState.dirY;
+      // Forgiving 115px pull span so small 5yo drags fold the whole seam smoothly!
+      const pullSpan = 115;
+      let nextFold;
+      if (dragState.initialFold > 0.85) {
+        nextFold = Math.max(0, Math.min(1, 1 - proj / pullSpan));
+        if (nextFold < 0.92) seam.isClosed = false;
+      } else {
+        nextFold = Math.max(0, Math.min(1, dragState.initialFold + proj / pullSpan));
+      }
+      seam.fold = nextFold;
+
+      if (Math.abs(nextFold - dragState.lastTickFold) > 0.11) {
+        dragState.lastTickFold = nextFold;
+        playStitchTick(nextFold);
+      }
+
+      if (dragState.initialFold <= 0.85 && nextFold >= 0.99 && !seam.isClosed) {
+        closeSeamComplete(currentStageIdx, dragState.seamIdx);
+      }
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    idleSeconds = 0;
+    const st = stageStates[currentStageIdx];
+    const seam = st.seams[dragState.seamIdx];
+
+    if (seam) {
+      if (dragState.movedDist < 14) {
+        // Simple tap on seam handle snaps it shut (or unfolds if already shut)
+        if (seam.isClosed || seam.fold > 0.7) {
+          openSeamComplete(currentStageIdx, dragState.seamIdx);
+        } else {
+          seam.targetFold = 1;
+        }
+      } else {
+        if (dragState.initialFold > 0.85) {
+          if (seam.fold < 0.68) {
+            openSeamComplete(currentStageIdx, dragState.seamIdx);
+          } else {
+            seam.fold = 1;
+            seam.isClosed = true;
+          }
+        } else {
+          // Generous snap threshold (30% pull completes the fold!)
+          if (seam.fold >= 0.3) {
+            seam.targetFold = 1;
+          } else {
+            seam.targetFold = 0;
+            playUnfoldOpen();
+          }
+        }
+      }
+    }
+
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch (err) {}
+    dragState = null;
+  }
+
+  canvas.addEventListener('pointerdown', handlePointerDown);
+  canvas.addEventListener('pointermove', handlePointerMove);
+  canvas.addEventListener('pointerup', handlePointerUp);
+  canvas.addEventListener('pointercancel', handlePointerUp);
+
+  // =========================================================================
+  // Update Loop (Fast Stage Progression & Active Idle World)
+  // =========================================================================
+  let lastTimestamp = performance.now();
+
+  function update(dt) {
+    globalTime += dt;
+
+    if (stageTransitionAlpha > 0) {
+      stageTransitionAlpha = Math.max(0, stageTransitionAlpha - dt * 2.4);
+    }
+
+    if (roomEffects.rainbowTimer > 0) roomEffects.rainbowTimer -= dt;
+    if (roomEffects.auroraTimer > 0) roomEffects.auroraTimer -= dt;
+
+    if (popupBadge) {
+      popupBadge.scale += (1 - popupBadge.scale) * Math.min(1, dt * 15);
+      popupBadge.timer -= dt;
+      if (popupBadge.timer <= 0) popupBadge = null;
+    }
+
+    // Smooth auto-advance to next stage after completing all seams in a room!
+    if (stageCompleteAdvanceTimer > 0 && !dragState && !galleryOpen) {
+      stageCompleteAdvanceTimer -= dt;
+      if (stageCompleteAdvanceTimer <= 0) {
+        const nextIdx = (currentStageIdx + 1) % STAGE_DEFS.length;
+        switchStage(nextIdx);
+      }
+    }
+
+    // Idle life & rapid ~9.5s time-of-day progression when left untouched
+    if (!dragState && !galleryOpen) {
+      idleSeconds += dt;
+      if (idleSeconds > 2.2) {
+        autoCycleTimer += dt;
+        if (autoCycleTimer >= AUTO_STAGE_INTERVAL) {
+          autoCycleTimer = 0;
+          const nextStage = (currentStageIdx + 1) % STAGE_DEFS.length;
+          switchStage(nextStage);
+        }
+      }
+
+      // Helper butterfly visits quickly (after 3.8s idle) to fold seams & trigger chains autonomously!
+      if (idleSeconds > 3.8 && !helperButterfly.active && Math.random() < dt * 0.9) {
+        const seamCount = getActiveSeamCount(currentStageIdx);
+        const st = stageStates[currentStageIdx];
+        // Prefer folding an open seam so accumulations grow even while watching!
+        let pick = -1;
+        for (let i = 0; i < seamCount; i++) {
+          if (!st.seams[i].isClosed) {
+            pick = i;
+            break;
+          }
+        }
+        if (pick === -1) pick = Math.floor(Math.random() * seamCount);
+
+        helperButterfly.active = true;
+        helperButterfly.x = -40;
+        helperButterfly.y = 350;
+        helperButterfly.targetSeam = pick;
+        helperButterfly.phase = 0;
+      }
+    }
+
+    if (helperButterfly.active) {
+      const layout = computeRoomLayout(currentStageIdx);
+      const sb = layout.seamBoxes[helperButterfly.targetSeam];
+      if (!sb) {
+        helperButterfly.active = false;
+      } else if (helperButterfly.phase === 0) {
+        const tx = sb.cx;
+        const ty = SEAM_HANDLE_Y - 12;
+        helperButterfly.x += (tx - helperButterfly.x) * Math.min(1, dt * 3.4);
+        helperButterfly.y += (ty - helperButterfly.y) * Math.min(1, dt * 3.4);
+        if (Math.hypot(tx - helperButterfly.x, ty - helperButterfly.y) < 20) {
+          const seam = stageStates[currentStageIdx].seams[helperButterfly.targetSeam];
+          if (seam.isClosed) {
+            seam.isClosed = false;
+            seam.targetFold = 0;
+          } else {
+            seam.targetFold = 1;
+          }
+          helperButterfly.phase = 1;
+        }
+      } else {
+        helperButterfly.x += 260 * dt;
+        helperButterfly.y -= 80 * dt;
+        if (helperButterfly.x > LOGICAL_W + 80) {
+          helperButterfly.active = false;
+        }
+      }
+    }
+
+    // Update Seams & Items
+    const st = stageStates[currentStageIdx];
+    const seamCount = getActiveSeamCount(currentStageIdx);
+    const itemCount = getActiveItemCount(currentStageIdx);
+
+    for (let i = 0; i < seamCount; i++) {
+      const seam = st.seams[i];
+      seam.pulse += dt * 3.6;
+
+      if (seam.targetFold !== null) {
+        const diff = seam.targetFold - seam.fold;
+        seam.fold += diff * Math.min(1, dt * 12);
+        if (Math.abs(diff) < 0.015) {
+          const fin = seam.targetFold;
+          seam.fold = fin;
+          seam.targetFold = null;
+          if (fin >= 0.99) {
+            closeSeamComplete(currentStageIdx, i);
+          } else {
+            seam.isClosed = false;
+          }
+        }
+      }
+
+      // Continually replay visible chain projectiles every 3.3s while touching!
+      const isLeftmostClosed = seam.isClosed && (i === 0 || !st.seams[i - 1].isClosed);
+      if (isLeftmostClosed) {
+        seam.repeatTimer -= dt;
+        if (seam.repeatTimer <= 0) {
+          seam.repeatTimer = 3.3;
+          triggerConnectedChain(currentStageIdx, i, false);
+        }
+      }
+    }
+
+    for (let i = 0; i < itemCount; i++) {
+      const it = st.items[i];
+      if (it.bounce > 0) it.bounce = Math.max(0, it.bounce - dt * 2.8);
+      if (it.tapAnim > 0) it.tapAnim = Math.max(0, it.tapAnim - dt * 2.2);
+      if (it.excitedTimer > 0) {
+        it.excitedTimer = Math.max(0, it.excitedTimer - dt);
+        if (it.excitedTimer <= 0) it.poweredLevel = 0;
+      }
+    }
+
+    // Update Chain Projectiles + Breadcrumb Sparkle Trail
+    for (let i = projectiles.length - 1; i >= 0; i--) {
+      const p = projectiles[i];
+      p.t += dt / p.duration;
+      const u = Math.min(1, Math.max(0, p.t));
+      const curX = p.sx + (p.tx - p.sx) * u;
+      const curY = p.sy + (p.ty - p.sy) * u - Math.sin(u * Math.PI) * 92;
+      p.trail.push({ x: curX, y: curY });
+      if (p.trail.length > 10) p.trail.shift();
+
+      if (p.t >= 1) {
+        projectiles.splice(i, 1);
+        onProjectileArrived(p);
+      }
+    }
+
+    // Update Flying Yarn Balls
+    for (let i = flyingYarns.length - 1; i >= 0; i--) {
+      const fy = flyingYarns[i];
+      fy.t += dt * 1.8;
+      if (fy.t >= 1) {
+        flyingYarns.splice(i, 1);
+        if (basketYarns.length < 52) {
+          basketYarns.push({
+            x: fy.tx,
+            y: fy.ty,
+            baseY: fy.ty,
+            vy: -48,
+            color: fy.color,
+            r: fy.radius,
+            rot: Math.random() * Math.PI
+          });
+        }
+      }
+    }
+
+    for (let i = 0; i < basketYarns.length; i++) {
+      const by = basketYarns[i];
+      if (by.y < by.baseY || by.vy !== 0) {
+        by.vy += 480 * dt;
+        by.y += by.vy * dt;
+        if (by.y >= by.baseY) {
+          by.y = by.baseY;
+          if (Math.abs(by.vy) > 35) by.vy = -by.vy * 0.35;
+          else by.vy = 0;
+        }
+      }
+    }
+
+    // Update Flying Combo Cards
+    for (let i = flyingCards.length - 1; i >= 0; i--) {
+      flyingCards[i].t += dt * 1.55;
+      if (flyingCards[i].t >= 1) {
+        flyingCards.splice(i, 1);
+      }
+    }
+
+    // Ambient floating life
+    if (Math.random() < dt * 2.4) {
+      if (currentStageIdx === 2) {
+        particles.push({
+          kind: 'petalFloat',
+          x: Math.random() * LOGICAL_W,
+          y: 120 + Math.random() * 160,
+          vx: 28 + Math.random() * 30,
+          vy: 14 + Math.random() * 16,
+          size: 8,
+          color: '#ffb4a2',
+          life: 3.4,
+          maxLife: 3.4
+        });
+      } else if (currentStageIdx === 3) {
+        particles.push({
+          kind: 'skyTwinkle',
+          x: 160 + Math.random() * 960,
+          y: 110 + Math.random() * 190,
+          vx: 0,
+          vy: 0,
+          size: 7 + Math.random() * 5,
+          color: '#fff3b0',
+          life: 1.5,
+          maxLife: 1.5
+        });
+      }
+    }
+
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      if (pt.life <= 0) {
+        particles.splice(i, 1);
+        continue;
+      }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      if (pt.kind === 'confetti' || pt.kind === 'star' || pt.kind === 'iceCubeMini') {
+        pt.vy += 175 * dt;
+      } else if (pt.kind === 'bubble') {
+        pt.vx += Math.sin(globalTime * 4 + i) * 20 * dt;
+      } else if (pt.kind === 'sheep') {
+        pt.vy += 75 * dt;
+      }
+    }
+  }
+
+  // =========================================================================
+  // Background Windows, 12 Furniture & 20 Decorations
+  // =========================================================================
+  function drawCloud(x, y, scale) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 20, 0, Math.PI * 2);
+    ctx.arc(20, -6, 24, 0, Math.PI * 2);
+    ctx.arc(42, 0, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawStarShape(cx, cy, outerR, innerR, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = (Math.PI * i) / 5 - Math.PI * 0.5;
+      const px = cx + Math.cos(a) * r;
+      const py = cy + Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawSkyWindow(stageIdx, wx, wy, ww, wh) {
+    ctx.save();
+    roundRectPath(ctx, wx, wy, ww, wh, 16);
+    ctx.clip();
+
+    if (stageIdx === 0) {
+      const g = ctx.createLinearGradient(0, wy, 0, wy + wh);
+      g.addColorStop(0, '#7bd5f5');
+      g.addColorStop(1, '#d9f7ff');
+      ctx.fillStyle = g;
+      ctx.fillRect(wx, wy, ww, wh);
+
+      const sunX = wx + ww * (0.25 + 0.5 * ((Math.sin(globalTime * 0.25) + 1) * 0.5));
+      const sunY = wy + wh * 0.36;
+      ctx.fillStyle = 'rgba(255, 236, 130, 0.38)';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 42 + Math.sin(globalTime * 2) * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(sunX, sunY, 26, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawCloud(wx + ((globalTime * 20) % (ww + 110)) - 55, wy + 40, 0.68);
+      ctx.fillStyle = '#8fd674';
+      ctx.beginPath();
+      ctx.ellipse(wx + ww * 0.5, wy + wh + 16, ww * 0.65, 52, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Flying bird
+      const bx = wx + ((globalTime * 45) % (ww + 80)) - 40;
+      const by = wy + 55 + Math.sin(globalTime * 4) * 9;
+      ctx.strokeStyle = '#3d5a80';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      const wing = Math.sin(globalTime * 12) * 6;
+      ctx.moveTo(bx - 9, by + wing);
+      ctx.quadraticCurveTo(bx - 4, by - 5, bx, by);
+      ctx.quadraticCurveTo(bx + 4, by - 5, bx + 9, by + wing);
+      ctx.stroke();
+    } else if (stageIdx === 1) {
+      const g = ctx.createLinearGradient(0, wy, 0, wy + wh);
+      g.addColorStop(0, '#4ea8de');
+      g.addColorStop(1, '#bde0fe');
+      ctx.fillStyle = g;
+      ctx.fillRect(wx, wy, ww, wh);
+
+      drawCloud(wx + ((globalTime * 16) % (ww + 100)) - 50, wy + 46, 0.75);
+      ctx.fillStyle = '#6ab04c';
+      ctx.beginPath();
+      ctx.arc(wx + ww - 22, wy + wh - 8, 44, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff6b6b';
+      ctx.beginPath();
+      ctx.arc(wx + ww - 34, wy + wh - 22, 6, 0, Math.PI * 2);
+      ctx.arc(wx + ww - 14, wy + wh - 28, 6, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (stageIdx === 2) {
+      const g = ctx.createLinearGradient(0, wy, 0, wy + wh);
+      g.addColorStop(0, '#ff758f');
+      g.addColorStop(0.55, '#ffaa64');
+      g.addColorStop(1, '#ffe699');
+      ctx.fillStyle = g;
+      ctx.fillRect(wx, wy, ww, wh);
+
+      ctx.fillStyle = '#ff595e';
+      ctx.beginPath();
+      ctx.arc(wx + ww * 0.5, wy + wh * 0.72, 34, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const g = ctx.createLinearGradient(0, wy, 0, wy + wh);
+      g.addColorStop(0, '#0d132a');
+      g.addColorStop(1, '#1d2b53');
+      ctx.fillStyle = g;
+      ctx.fillRect(wx, wy, ww, wh);
+
+      const mx = wx + ww * 0.7;
+      const my = wy + 52;
+      ctx.fillStyle = '#ffe66d';
+      ctx.beginPath();
+      ctx.arc(mx, my, 23, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#141d3b';
+      ctx.beginPath();
+      ctx.arc(mx + 10, my - 6, 20, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let s = 0; s < 12; s++) {
+        const sx = wx + ((s * 61 + 19) % (ww - 20)) + 10;
+        const sy = wy + ((s * 41 + 15) % (wh - 24)) + 12;
+        const r = 1.8 + Math.sin(globalTime * 3 + s) * 1.1;
+        ctx.fillStyle = '#fff9c4';
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.6, r), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6.5;
+    roundRectPath(ctx, wx, wy, ww, wh, 16);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(wx + ww * 0.5, wy);
+    ctx.lineTo(wx + ww * 0.5, wy + wh);
+    ctx.moveTo(wx, wy + wh * 0.55);
+    ctx.lineTo(wx + ww, wy + wh * 0.55);
+    ctx.stroke();
+  }
+
+  function drawGarlandFlags(x0, x1, y) {
+    const cols = ['#ff7b89', '#ffd166', '#6ee7b7', '#7cc6fe'];
+    let idx = 0;
+    for (let x = x0 + 6; x < x1 - 18; x += 30) {
+      ctx.fillStyle = cols[idx % cols.length];
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + 22, y);
+      ctx.lineTo(x + 11, y + 20 + Math.sin(globalTime * 3 + idx) * 2);
+      ctx.closePath();
+      ctx.fill();
+      idx++;
+    }
+  }
+
+  function drawSeamInteriorContent(stageIdx, seamIdx, localW) {
+    const cx = localW * 0.5;
+
+    ctx.fillStyle = stageIdx === 3 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.34)';
+    for (let px = 18; px < localW; px += 40) {
+      ctx.fillRect(px, ROOM_TOP, 13, WALL_BOTTOM - ROOM_TOP);
+    }
+
+    if (seamIdx === 1) {
+      drawSkyWindow(stageIdx, cx - 68, 128, 136, 152);
+    }
+
+    if (stageIdx === 0) {
+      drawGarlandFlags(0, localW, 92);
+      if (seamIdx === 0) {
+        // Pendulum Wall Clock (Deco 1)
+        ctx.fillStyle = '#8d5b4c';
+        ctx.beginPath();
+        ctx.arc(cx, 178, 28, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fffdf7';
+        ctx.beginPath();
+        ctx.arc(cx, 178, 21, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#5c3d2e';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(cx, 178);
+        ctx.lineTo(cx + Math.cos(globalTime) * 12, 178 + Math.sin(globalTime) * 12);
+        ctx.moveTo(cx, 178);
+        ctx.lineTo(cx, 164);
+        ctx.stroke();
+        const pendAng = Math.sin(globalTime * 3.4) * 0.35;
+        ctx.beginPath();
+        ctx.moveTo(cx, 205);
+        ctx.lineTo(cx + Math.sin(pendAng) * 30, 205 + Math.cos(pendAng) * 30);
+        ctx.stroke();
+        ctx.fillStyle = '#f4a261';
+        ctx.beginPath();
+        ctx.arc(cx + Math.sin(pendAng) * 30, 205 + Math.cos(pendAng) * 30, 8, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Red Sofa (Furn 1) + Dot Cushion (Deco 5)
+        ctx.fillStyle = '#e76f51';
+        roundRectPath(ctx, cx - 64, 495, 128, 98, 22);
+        ctx.fill();
+        ctx.fillStyle = '#f4845f';
+        roundRectPath(ctx, cx - 52, 535, 104, 50, 14);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        roundRectPath(ctx, cx - 40, 512, 32, 30, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(cx - 24, 527, 4, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (seamIdx === 1) {
+        // Oak Low Table (Furn 2)
+        ctx.fillStyle = '#b07d4f';
+        roundRectPath(ctx, cx - 54, 548, 108, 18, 6);
+        ctx.fill();
+        ctx.fillRect(cx - 42, 564, 10, 44);
+        ctx.fillRect(cx + 32, 564, 10, 44);
+      } else if (seamIdx === 2) {
+        // Mountain Frame (Deco 2)
+        ctx.fillStyle = '#d4a373';
+        roundRectPath(ctx, cx - 36, 140, 72, 54, 6);
+        ctx.fill();
+        ctx.fillStyle = '#a8dadc';
+        ctx.fillRect(cx - 30, 146, 60, 42);
+        ctx.fillStyle = '#52b788';
+        ctx.beginPath();
+        ctx.moveTo(cx - 28, 188);
+        ctx.lineTo(cx - 6, 158);
+        ctx.lineTo(cx + 16, 188);
+        ctx.fill();
+
+        // Bookshelf (Furn 3) + Mini Pothos (Deco 3)
+        ctx.fillStyle = '#9c6644';
+        roundRectPath(ctx, cx - 50, 392, 100, 204, 8);
+        ctx.fill();
+        ctx.fillStyle = '#7f5539';
+        ctx.fillRect(cx - 42, 408, 84, 52);
+        ctx.fillRect(cx - 42, 472, 84, 52);
+        const bCols = ['#ef476f', '#ffd166', '#06d6a0', '#118ab2'];
+        for (let b = 0; b < 4; b++) {
+          ctx.fillStyle = bCols[b];
+          ctx.fillRect(cx - 36 + b * 17, 420, 13, 40);
+          ctx.fillRect(cx - 32 + b * 17, 484, 13, 40);
+        }
+        ctx.fillStyle = '#e07a5f';
+        ctx.fillRect(cx - 14, 370, 28, 22);
+        ctx.fillStyle = '#40916c';
+        ctx.beginPath();
+        ctx.arc(cx - 10, 364, 12, 0, Math.PI * 2);
+        ctx.arc(cx + 8, 362, 13, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (stageIdx === 1) {
+      if (seamIdx === 0) {
+        // Ladle Rack (Deco 6)
+        ctx.strokeStyle = '#6c757d';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(cx - 42, 150);
+        ctx.lineTo(cx + 42, 150);
+        ctx.stroke();
+        ctx.fillStyle = '#495057';
+        ctx.fillRect(cx - 24, 150, 4, 28);
+        ctx.beginPath();
+        ctx.arc(cx - 22, 192, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillRect(cx + 16, 150, 4, 32);
+        ctx.beginPath();
+        ctx.arc(cx + 18, 186, 9, 0, Math.PI);
+        ctx.fill();
+
+        // Country Cupboard (Furn 4)
+        ctx.fillStyle = '#74c69d';
+        roundRectPath(ctx, cx - 52, 398, 104, 198, 10);
+        ctx.fill();
+        ctx.fillStyle = '#d8f3dc';
+        ctx.fillRect(cx - 42, 412, 84, 75);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(cx - 16, 458, 17, 0, Math.PI * 2);
+        ctx.arc(cx + 16, 458, 17, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (seamIdx === 1) {
+        // Red Dot Curtain (Deco 9)
+        ctx.fillStyle = '#ff6b6b';
+        roundRectPath(ctx, cx - 74, 120, 148, 28, 10);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        for (let d = -54; d <= 54; d += 22) {
+          ctx.beginPath();
+          ctx.arc(cx + d, 134, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        // Spice Shelf (Deco 7)
+        ctx.fillStyle = '#bc6c25';
+        ctx.fillRect(cx - 46, 322, 92, 10);
+        ['#e63946', '#ffb703', '#8ac926'].forEach((sc, s) => {
+          ctx.fillStyle = sc;
+          roundRectPath(ctx, cx - 34 + s * 26, 300, 18, 22, 4);
+          ctx.fill();
+        });
+        // Checkered Table (Furn 5) + Table Vase (Deco 10)
+        ctx.fillStyle = '#a47148';
+        ctx.fillRect(cx - 44, 530, 10, 72);
+        ctx.fillRect(cx + 34, 530, 10, 72);
+        ctx.fillStyle = '#ff758f';
+        roundRectPath(ctx, cx - 56, 515, 112, 24, 6);
+        ctx.fill();
+        ctx.fillStyle = '#4cc9f0';
+        ctx.beginPath();
+        ctx.arc(cx, 504, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(cx, 488, 8, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (seamIdx === 2) {
+        // Apple Calendar (Deco 8)
+        ctx.fillStyle = '#ffffff';
+        roundRectPath(ctx, cx - 32, 150, 64, 74, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ef476f';
+        roundRectPath(ctx, cx - 32, 150, 64, 20, 8);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(cx, 196, 14, 0, Math.PI * 2);
+        ctx.fill();
+        // Wooden Chair (Furn 6)
+        ctx.fillStyle = '#d4a373';
+        roundRectPath(ctx, cx - 34, 480, 12, 120, 4);
+        ctx.fill();
+        ctx.fillRect(cx - 34, 540, 68, 14);
+        ctx.fillRect(cx + 22, 550, 12, 50);
+      }
+    } else if (stageIdx === 2) {
+      const gg = ctx.createLinearGradient(0, ROOM_TOP, 0, WALL_BOTTOM);
+      gg.addColorStop(0, '#ff9e7d');
+      gg.addColorStop(1, '#ffd9a0');
+      ctx.fillStyle = gg;
+      ctx.fillRect(0, ROOM_TOP, localW, WALL_BOTTOM - ROOM_TOP);
+
+      // String Lanterns (Deco 14)
+      ctx.strokeStyle = '#5c4742';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 102);
+      ctx.quadraticCurveTo(cx, 126, localW, 102);
+      ctx.stroke();
+      for (let lx = 26; lx < localW - 14; lx += 48) {
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(lx, 115 + Math.sin(globalTime * 3 + lx) * 2, 11, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Stepping Stones (Deco 15)
+      ctx.fillStyle = '#d9cfc1';
+      ctx.beginPath();
+      ctx.ellipse(cx, 690, 34, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (seamIdx === 0) {
+        // Red Mailbox (Deco 11) + Garden Bench (Furn 7)
+        ctx.fillStyle = '#8d5b4c';
+        ctx.fillRect(cx - 34, 425, 10, 170);
+        ctx.fillStyle = '#e63946';
+        roundRectPath(ctx, cx - 54, 390, 48, 38, 14);
+        ctx.fill();
+        ctx.fillStyle = '#9c6644';
+        roundRectPath(ctx, cx - 44, 505, 96, 26, 5);
+        ctx.fill();
+        ctx.fillRect(cx - 46, 543, 100, 14);
+        ctx.fillRect(cx - 36, 557, 10, 42);
+        ctx.fillRect(cx + 38, 557, 10, 42);
+      } else if (seamIdx === 1) {
+        // White Fence (Furn 8) + Birdhouse (Deco 12)
+        ctx.fillStyle = '#fffdf7';
+        for (let fx = 10; fx < localW - 14; fx += 26) {
+          roundRectPath(ctx, fx, 472, 18, 125, 6);
+          ctx.fill();
+        }
+        ctx.fillRect(4, 502, localW - 8, 12);
+        ctx.fillRect(4, 556, localW - 8, 12);
+        ctx.fillStyle = '#bc6c25';
+        ctx.fillRect(cx - 4, 315, 8, 160);
+        ctx.fillStyle = '#f4a261';
+        roundRectPath(ctx, cx - 28, 265, 56, 52, 6);
+        ctx.fill();
+        ctx.fillStyle = '#e76f51';
+        ctx.beginPath();
+        ctx.moveTo(cx - 36, 269);
+        ctx.lineTo(cx, 239);
+        ctx.lineTo(cx + 36, 269);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#3d2c2e';
+        ctx.beginPath();
+        ctx.arc(cx, 291, 10, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (seamIdx === 2) {
+        // Weathercock (Deco 13) + Brick Stand (Furn 9)
+        ctx.strokeStyle = '#4a4e69';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(cx, 180);
+        ctx.lineTo(cx, 285);
+        const wSpan = Math.cos(globalTime * 1.6) * 26;
+        ctx.moveTo(cx - wSpan, 200);
+        ctx.lineTo(cx + wSpan, 200);
+        ctx.stroke();
+        ctx.fillStyle = '#e63946';
+        ctx.beginPath();
+        ctx.arc(cx, 172, 12, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#b56576';
+        roundRectPath(ctx, cx - 46, 514, 92, 84, 6);
+        ctx.fill();
+      }
+    } else if (stageIdx === 3) {
+      // Star Mobile (Deco 17)
+      const sway = Math.sin(globalTime * 2.2 + seamIdx) * 8;
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, ROOM_TOP);
+      ctx.lineTo(cx + sway, 125);
+      ctx.stroke();
+      drawStarShape(cx + sway, 132, 11, 5, '#ffd166');
+
+      if (seamIdx === 0) {
+        // Constellation Poster (Deco 16) + Astro Desk (Furn 10) + Mini Globe (Deco 18)
+        ctx.fillStyle = '#1b263b';
+        roundRectPath(ctx, cx - 36, 165, 72, 88, 8);
+        ctx.fill();
+        ctx.strokeStyle = '#72efdd';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(cx - 18, 190);
+        ctx.lineTo(cx - 4, 205);
+        ctx.lineTo(cx + 14, 196);
+        ctx.lineTo(cx + 10, 226);
+        ctx.stroke();
+
+        ctx.fillStyle = '#6d597a';
+        roundRectPath(ctx, cx - 50, 518, 100, 20, 6);
+        ctx.fill();
+        ctx.fillRect(cx - 40, 538, 10, 64);
+        ctx.fillRect(cx + 30, 538, 10, 64);
+        ctx.fillStyle = '#4ea8de';
+        ctx.beginPath();
+        ctx.arc(cx, 494, 16, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (seamIdx === 1) {
+        // Star Round Rug (Furn 11)
+        ctx.fillStyle = '#5e548e';
+        ctx.beginPath();
+        ctx.ellipse(cx, 695, 64, 22, 0, 0, Math.PI * 2);
+        ctx.fill();
+        drawStarShape(cx, 695, 14, 6, '#ffe66d');
+      } else if (seamIdx === 2) {
+        // Moon Tapestry (Deco 19) + Drawer Chest (Furn 12) + Steaming Tea (Deco 20)
+        ctx.fillStyle = '#48bfe3';
+        roundRectPath(ctx, cx - 30, 162, 60, 84, 6);
+        ctx.fill();
+        ctx.fillStyle = '#ffe66d';
+        ctx.beginPath();
+        ctx.arc(cx, 204, 15, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#7f5539';
+        roundRectPath(ctx, cx - 46, 504, 92, 96, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ddb892';
+        ctx.fillRect(cx - 36, 518, 72, 28);
+        ctx.fillRect(cx - 36, 556, 72, 28);
+        ctx.fillStyle = '#ffcad4';
+        ctx.beginPath();
+        ctx.arc(cx, 494, 11, 0, Math.PI);
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawWallAndFloorBase(def, width) {
+    const wg = ctx.createLinearGradient(0, ROOM_TOP, 0, WALL_BOTTOM);
+    wg.addColorStop(0, def.wallTop);
+    wg.addColorStop(1, def.wallBottom);
+    ctx.fillStyle = wg;
+    ctx.fillRect(0, ROOM_TOP, width, WALL_BOTTOM - ROOM_TOP);
+
+    ctx.fillStyle = def.trimColor;
+    ctx.fillRect(0, WALL_BOTTOM - 12, width, 14);
+
+    const fg = ctx.createLinearGradient(0, WALL_BOTTOM, 0, FLOOR_BOTTOM);
+    fg.addColorStop(0, def.floorTop);
+    fg.addColorStop(1, def.floorBottom);
+    ctx.fillStyle = fg;
+    ctx.fillRect(0, WALL_BOTTOM, width, FLOOR_BOTTOM - WALL_BOTTOM);
+
+    ctx.strokeStyle = 'rgba(0,0,0,0.07)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, WALL_BOTTOM + 65);
+    ctx.lineTo(width, WALL_BOTTOM + 65);
+    ctx.moveTo(0, WALL_BOTTOM + 135);
+    ctx.lineTo(width, WALL_BOTTOM + 135);
+    ctx.stroke();
+  }
+
+  // =========================================================================
+  // FIX (1): Clean, Bold Dotted Sewing Lines + Animated Inward Arrow Guides!
+  // Zero messy zig-zag scribble lines! Reads clearly as fabric dotted seams.
+  // =========================================================================
+  function drawBoldInwardArrow(x, y, dir, color, scale = 1) {
+    // dir: +1 points RIGHT (-->), -1 points LEFT (<--)
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(dir * scale, scale);
+
+    // White outline for maximum contrast against any wall/floor
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(-17, -9);
+    ctx.lineTo(1, -9);
+    ctx.lineTo(1, -17);
+    ctx.lineTo(20, 0);
+    ctx.lineTo(1, 17);
+    ctx.lineTo(1, 9);
+    ctx.lineTo(-17, 9);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bright colored inner arrow
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(-14, -6);
+    ctx.lineTo(3, -6);
+    ctx.lineTo(3, -13);
+    ctx.lineTo(16, 0);
+    ctx.lineTo(3, 13);
+    ctx.lineTo(3, 6);
+    ctx.lineTo(-14, 6);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawThickDottedSeamLine(lx, topY, botY, color) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    // Crisp white outer casing so dotted stitches pop on every background!
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 11;
+    ctx.setLineDash([16, 15]);
+    ctx.beginPath();
+    ctx.moveTo(lx, topY);
+    ctx.lineTo(lx, botY);
+    ctx.stroke();
+
+    // Bold colored inner stitch dashes
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 6.5;
+    ctx.setLineDash([16, 15]);
+    ctx.beginPath();
+    ctx.moveTo(lx, topY);
+    ctx.lineTo(lx, botY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  function drawSeamSegment(stageIdx, seamBox, seamState) {
+    const def = STAGE_DEFS[stageIdx];
+    const { x, w, maxW, fold } = seamBox;
+
+    if (fold >= 0.985) {
+      // Completely folded shut: single crisp bold dotted seam + cute tucked pleat crest + fastened button!
+      drawThickDottedSeamLine(x + w * 0.5, ROOM_TOP + 10, FLOOR_BOTTOM - 10, seamState.color);
+
+      for (let p = -2; p <= 2; p++) {
+        ctx.fillStyle = p % 2 === 0 ? '#ffffff' : seamState.color;
+        ctx.beginPath();
+        ctx.ellipse(x + w * 0.5 + p * 6, ROOM_TOP + 10, 7, 16, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      drawSeamButtonHandle(x + w * 0.5, SEAM_HANDLE_Y, seamState.color, true, seamState.pulse, 0);
+      return;
+    }
+
+    if (fold <= 0.005) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, ROOM_TOP, w, FLOOR_BOTTOM - ROOM_TOP);
+      ctx.clip();
+      ctx.translate(x, 0);
+      drawWallAndFloorBase(def, w);
+      drawSeamInteriorContent(stageIdx, seamBox.index, maxW);
+      ctx.restore();
+    } else {
+      // Smooth 6-pleat curtain accordion fold
+      const numPleats = 6;
+      const pw = w / numPleats;
+
+      for (let p = 0; p < numPleats; p++) {
+        const px = x + p * pw;
+        const isPeak = p % 2 === 0;
+        const zigY = (isPeak ? -1 : 1) * fold * 16;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(px, ROOM_TOP + (isPeak ? zigY : -zigY));
+        ctx.lineTo(px + pw + 0.6, ROOM_TOP + (isPeak ? -zigY : zigY));
+        ctx.lineTo(px + pw + 0.6, FLOOR_BOTTOM + (isPeak ? -zigY : zigY));
+        ctx.lineTo(px, FLOOR_BOTTOM + (isPeak ? zigY : -zigY));
+        ctx.closePath();
+        ctx.clip();
+
+        ctx.translate(px - p * pw, zigY * 0.55);
+        ctx.translate(x, 0);
+        ctx.scale(w / maxW, 1);
+        drawWallAndFloorBase(def, maxW);
+        drawSeamInteriorContent(stageIdx, seamBox.index, maxW);
+        ctx.restore();
+
+        ctx.save();
+        ctx.fillStyle = isPeak
+          ? `rgba(255, 255, 255, ${fold * 0.24})`
+          : `rgba(38, 24, 56, ${fold * 0.34})`;
+        ctx.fillRect(px, ROOM_TOP - 18, pw + 0.5, FLOOR_BOTTOM - ROOM_TOP + 36);
+        ctx.restore();
+      }
+    }
+
+    // Thick, unmistakable dotted sewing lines along left edge, right edge, and center!
+    drawThickDottedSeamLine(x + 4, ROOM_TOP + 12, FLOOR_BOTTOM - 12, seamState.color);
+    drawThickDottedSeamLine(x + w - 4, ROOM_TOP + 12, FLOOR_BOTTOM - 12, seamState.color);
+
+    // Clear horizontal stitch tie & animated inward arrow guides showing "pull edges together!"
+    if (w > 46) {
+      const slide = Math.sin(seamState.pulse * 1.3) * 6;
+      const guideYTop = 275;
+      const guideYBot = 650;
+
+      // Subtle dotted horizontal guide tracks
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([8, 8]);
+      ctx.beginPath();
+      ctx.moveTo(x + 16, SEAM_HANDLE_Y);
+      ctx.lineTo(x + w - 16, SEAM_HANDLE_Y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Upper & lower inward-pointing arrow pairs
+      if (w > 78) {
+        drawBoldInwardArrow(x + 26 + slide, guideYTop, 1, seamState.color, 0.85);
+        drawBoldInwardArrow(x + w - 26 - slide, guideYTop, -1, seamState.color, 0.85);
+
+        drawBoldInwardArrow(x + 26 + slide, guideYBot, 1, seamState.color, 0.85);
+        drawBoldInwardArrow(x + w - 26 - slide, guideYBot, -1, seamState.color, 0.85);
+      }
+    }
+
+    drawSeamButtonHandle(x + w * 0.5, SEAM_HANDLE_Y, seamState.color, false, seamState.pulse, w);
+  }
+
+  function drawSeamButtonHandle(cx, cy, color, isFastened, pulse, seamW) {
+    ctx.save();
+    const wob = isFastened ? 1 : 1 + Math.sin(pulse) * 0.06;
+    ctx.translate(cx, cy);
+    ctx.scale(wob, wob);
+
+    if (isFastened) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.ellipse(-19, 4, 15, 8, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(19, 4, 15, 8, 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.48)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 42, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Prominent left & right inward squeeze arrows right next to the sewing button!
+      if (seamW > 65) {
+        const shift = Math.sin(pulse * 1.4) * 5;
+        drawBoldInwardArrow(-52 + shift, 0, 1, color, 1.05);
+        drawBoldInwardArrow(52 - shift, 0, -1, color, 1.05);
+      }
+    }
+
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath();
+    ctx.arc(0, 4, isFastened ? 21 : 30, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Big Sewing Button
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(0, 0, isFastened ? 21 : 30, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, isFastened ? 16 : 23, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const holeOff = isFastened ? 5 : 7;
+    ctx.fillStyle = '#3d2c3e';
+    [
+      [-holeOff, -holeOff],
+      [holeOff, -holeOff],
+      [-holeOff, holeOff],
+      [holeOff, holeOff]
+    ].forEach(([hx, hy]) => {
+      ctx.beginPath();
+      ctx.arc(hx, hy, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(-holeOff, -holeOff);
+    ctx.lineTo(holeOff, holeOff);
+    ctx.moveTo(holeOff, -holeOff);
+    ctx.lineTo(-holeOff, holeOff);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // FIX (3): Large, Expressive Connectable Objects (1.38x Scale!)
+  // Open doors, skating ice-hat penguins, overflowing honey & lively reactions!
+  // =========================================================================
+  function drawConnectableObject(type, cx, baseY, itemState, scaleOverride = null) {
+    ctx.save();
+    ctx.translate(cx, baseY);
+
+    const b = itemState ? itemState.bounce : 0;
+    const excited = itemState ? itemState.excitedTimer > 0 : false;
+    const mega = itemState ? itemState.poweredLevel >= 2 : false;
+    const baseScale = scaleOverride !== null ? scaleOverride : 1.38;
+
+    const sx = baseScale * (1 + Math.sin(b * Math.PI) * 0.13);
+    const sy = baseScale * (1 - Math.sin(b * Math.PI) * 0.1);
+    ctx.scale(sx, sy);
+
+    // Contact shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 5, 50, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    switch (type) {
+      case 'fridge': {
+        // Tall Pastel Blue-White Fridge
+        ctx.fillStyle = '#f1faee';
+        roundRectPath(ctx, -46, -156, 92, 156, 16);
+        ctx.fill();
+        ctx.strokeStyle = '#72cde0';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(-44, -90);
+        ctx.lineTo(44, -90);
+        ctx.stroke();
+
+        // Handles
+        ctx.fillStyle = '#3d7ea6';
+        roundRectPath(ctx, -36, -132, 8, 26, 4);
+        ctx.fill();
+        roundRectPath(ctx, -36, -76, 8, 36, 4);
+        ctx.fill();
+
+        // Freezer door swings wide open showing sparkling ice cubes inside when excited!
+        if (excited) {
+          ctx.fillStyle = '#caf0f8';
+          roundRectPath(ctx, -18, -146, 56, 48, 8);
+          ctx.fill();
+          // Open door flap on right
+          ctx.fillStyle = '#e0f7fc';
+          ctx.strokeStyle = '#72cde0';
+          ctx.lineWidth = 3;
+          roundRectPath(ctx, 36, -150, 26, 54, 6);
+          ctx.fill();
+          ctx.stroke();
+          // Stacked glistening ice cubes inside freezer
+          ctx.fillStyle = '#ffffff';
+          roundRectPath(ctx, -10, -124, 18, 18, 4);
+          ctx.fill();
+          roundRectPath(ctx, 12, -128, 18, 18, 4);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'tv': {
+        // Wooden TV cabinet
+        ctx.fillStyle = '#8d5b4c';
+        roundRectPath(ctx, -48, -40, 96, 40, 8);
+        ctx.fill();
+        // Rabbit-ear antenna
+        ctx.strokeStyle = '#5c677d';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(-12, -134);
+        ctx.lineTo(-28, -156);
+        ctx.moveTo(12, -134);
+        ctx.lineTo(28, -156);
+        ctx.stroke();
+        // Big Retro Pink-Coral TV
+        ctx.fillStyle = '#ff6b81';
+        roundRectPath(ctx, -54, -136, 108, 96, 16);
+        ctx.fill();
+        // Wide Screen
+        ctx.fillStyle = excited ? '#dff8ff' : '#90e0ef';
+        roundRectPath(ctx, -44, -126, 80, 76, 11);
+        ctx.fill();
+
+        // Big Adorable Penguin inside TV!
+        const pJump = excited ? Math.abs(Math.sin(globalTime * 10)) * 14 : Math.sin(globalTime * 3) * 2.5;
+        const px = -4 + Math.sin(globalTime * 2.8) * (excited ? 14 : 5);
+        const py = -66 - pJump;
+
+        if (excited || (itemState && itemState.hasIceHat)) {
+          // Iceberg surfboard under skating penguin
+          ctx.fillStyle = '#ffffff';
+          roundRectPath(ctx, px - 18, -62, 36, 10, 5);
+          ctx.fill();
+        }
+
+        // Penguin body & flippers
+        ctx.fillStyle = '#2b2d42';
+        ctx.beginPath();
+        ctx.ellipse(px, py - 12, 17, 21, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Flapping wings when happy!
+        const wingAng = excited ? Math.sin(globalTime * 18) * 0.5 : 0.2;
+        ctx.save();
+        ctx.translate(px - 15, py - 14);
+        ctx.rotate(wingAng);
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 5, 11, 0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        ctx.save();
+        ctx.translate(px + 15, py - 14);
+        ctx.rotate(-wingAng);
+        ctx.beginPath();
+        ctx.ellipse(0, 4, 5, 11, -0.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // White belly & eyes
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(px, py - 9, 11, 15, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b2d42';
+        ctx.beginPath();
+        ctx.arc(px - 5, py - 19, 2.3, 0, Math.PI * 2);
+        ctx.arc(px + 5, py - 19, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffb703';
+        ctx.beginPath();
+        ctx.moveTo(px - 5, py - 15);
+        ctx.lineTo(px + 5, py - 15);
+        ctx.lineTo(px, py - 9);
+        ctx.fill();
+
+        // Cute glistening Ice Cube Hat on penguin's head after catching ice from Fridge!
+        if (excited || (itemState && itemState.hasIceHat)) {
+          ctx.fillStyle = 'rgba(202, 240, 248, 0.92)';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          roundRectPath(ctx, px - 8, py - 43, 16, 14, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'fan': {
+        ctx.fillStyle = '#48cae4';
+        roundRectPath(ctx, -30, -18, 60, 18, 8);
+        ctx.fill();
+        ctx.fillRect(-8, -80, 16, 65);
+        ctx.save();
+        ctx.translate(0, -104);
+        ctx.fillStyle = 'rgba(255,255,255,0.68)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.rotate(globalTime * (excited ? 18 : 6));
+        ctx.fillStyle = mega ? '#ff7597' : '#0096c7';
+        for (let k = 0; k < 3; k++) {
+          ctx.rotate((Math.PI * 2) / 3);
+          ctx.beginPath();
+          ctx.ellipse(0, -20, 11, 20, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+        ctx.strokeStyle = '#48cae4';
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(0, -104, 42, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      }
+
+      case 'fishbowl': {
+        ctx.fillStyle = '#bc6c25';
+        roundRectPath(ctx, -40, -50, 80, 14, 5);
+        ctx.fill();
+        ctx.fillRect(-30, -38, 11, 38);
+        ctx.fillRect(19, -38, 11, 38);
+        ctx.fillStyle = 'rgba(144, 224, 239, 0.82)';
+        ctx.beginPath();
+        ctx.arc(0, -90, 42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.fillStyle = '#caf0f8';
+        roundRectPath(ctx, -26, -134, 52, 9, 4);
+        ctx.fill();
+
+        const fx = Math.sin(globalTime * 3.2) * 15;
+        const fy = -88 + (excited ? -Math.abs(Math.sin(globalTime * 9)) * 20 : Math.cos(globalTime * 2) * 4);
+        ctx.fillStyle = '#ff595e';
+        ctx.beginPath();
+        ctx.ellipse(fx, fy, 15, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(fx - 12, fy);
+        ctx.lineTo(fx - 24, fy - 8);
+        ctx.lineTo(fx - 24, fy + 8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(fx + 7, fy - 2, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b2d42';
+        ctx.beginPath();
+        ctx.arc(fx + 8, fy - 2, 1.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'toyTrain': {
+        const wheelRot = globalTime * (excited ? 14 : 2.5);
+        const tilt = excited ? -0.13 * Math.abs(Math.sin(globalTime * 8)) : 0;
+        ctx.rotate(tilt);
+        ctx.fillStyle = '#ef476f';
+        roundRectPath(ctx, -46, -68, 92, 46, 10);
+        ctx.fill();
+        ctx.fillStyle = '#118ab2';
+        roundRectPath(ctx, -44, -104, 46, 42, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.fillRect(18, -98, 18, 32);
+        [-24, 20].forEach((wx) => {
+          ctx.fillStyle = '#2b2d42';
+          ctx.beginPath();
+          ctx.arc(wx, -17, 17, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.moveTo(wx, -17);
+          ctx.lineTo(wx + Math.cos(wheelRot) * 12, -17 + Math.sin(wheelRot) * 12);
+          ctx.stroke();
+        });
+        break;
+      }
+
+      case 'toaster': {
+        ctx.fillStyle = '#f8edeb';
+        roundRectPath(ctx, -46, -46, 92, 46, 8);
+        ctx.fill();
+        const pop = excited ? 30 + Math.abs(Math.sin(globalTime * 8)) * 16 : 14;
+        ctx.fillStyle = '#e09f3e';
+        roundRectPath(ctx, -26, -100 - pop, 52, 42, 10);
+        ctx.fill();
+        ctx.fillStyle = '#f3d5b5';
+        roundRectPath(ctx, -20, -95 - pop, 40, 32, 7);
+        ctx.fill();
+        ctx.fillStyle = '#e63946';
+        roundRectPath(ctx, -42, -106, 84, 62, 16);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, -75, 11, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'honeyJar': {
+        ctx.fillStyle = '#f8edeb';
+        roundRectPath(ctx, -44, -46, 88, 46, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffb703';
+        roundRectPath(ctx, -36, -118, 72, 74, 24);
+        ctx.fill();
+        ctx.fillStyle = '#fb8500';
+        roundRectPath(ctx, -30, -128, 60, 16, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(-12, -108, 9, 0, Math.PI * 2);
+        ctx.arc(5, -104, 11, 0, Math.PI * 2);
+        ctx.arc(19, -109, 8, 0, Math.PI * 2);
+        ctx.fill();
+        const bx = Math.cos(globalTime * 3.5) * 40;
+        const by = -140 + Math.sin(globalTime * 7) * 8;
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 12, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#3d2c2e';
+        ctx.fillRect(bx - 3, by - 8, 4, 16);
+        ctx.fillStyle = 'rgba(255,255,255,0.88)';
+        ctx.beginPath();
+        ctx.arc(bx, by - 10, 6.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'pancake': {
+        ctx.fillStyle = '#f8edeb';
+        roundRectPath(ctx, -48, -46, 96, 46, 8);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(0, -50, 50, 13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        const layers = mega ? 4 : 3;
+        for (let l = 0; l < layers; l++) {
+          ctx.fillStyle = l % 2 === 0 ? '#d98a3c' : '#e69f4c';
+          ctx.beginPath();
+          ctx.ellipse(0, -59 - l * 15, 36 - l * 2, 12, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = excited || (itemState && itemState.hasHoneyCoat) ? '#ffb703' : '#fff3b0';
+        ctx.beginPath();
+        ctx.ellipse(0, -59 - (layers - 1) * 15 - 6, excited ? 25 : 12, 7, 0, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'milkPitcher': {
+        ctx.fillStyle = '#f8edeb';
+        roundRectPath(ctx, -46, -46, 92, 46, 8);
+        ctx.fill();
+        ctx.save();
+        ctx.translate(-10, -84);
+        if (excited) ctx.rotate(0.32 * Math.sin(globalTime * 6));
+        ctx.fillStyle = '#ffffff';
+        roundRectPath(ctx, -24, -34, 48, 70, 16);
+        ctx.fill();
+        ctx.fillStyle = '#4ea8de';
+        ctx.beginPath();
+        ctx.arc(-6, -4, 9, 0, Math.PI * 2);
+        ctx.arc(9, 15, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        ctx.fillStyle = '#ffcad4';
+        roundRectPath(ctx, 15, -78, 30, 32, 6);
+        ctx.fill();
+        if (excited) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(30, -82, 13, 0, Math.PI * 2);
+          ctx.arc(30, -93, 9, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'fruitBasket': {
+        ctx.fillStyle = '#d4a373';
+        ctx.beginPath();
+        ctx.arc(0, -54, 46, 0, Math.PI);
+        ctx.fill();
+        ctx.strokeStyle = '#bc6c25';
+        ctx.lineWidth = 5.5;
+        ctx.beginPath();
+        ctx.arc(0, -58, 40, Math.PI, 0);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(-17, -62, 17, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ef476f';
+        ctx.beginPath();
+        ctx.arc(15, -64, 16, 0, Math.PI * 2);
+        ctx.arc(0, -74, 15, 0, Math.PI * 2);
+        ctx.fill();
+        if (excited || (itemState && itemState.hasCreamTop)) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(0, -94, 16, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#e63946';
+          ctx.beginPath();
+          ctx.arc(0, -109, 7.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'wateringCan': {
+        ctx.save();
+        ctx.translate(0, -50);
+        if (excited) ctx.rotate(0.34);
+        ctx.fillStyle = '#52b788';
+        roundRectPath(ctx, -32, -38, 62, 66, 14);
+        ctx.fill();
+        ctx.strokeStyle = '#52b788';
+        ctx.lineWidth = 12;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(26, -4);
+        ctx.lineTo(50, -34);
+        ctx.stroke();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(52, -36, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#40916c';
+        ctx.lineWidth = 6.5;
+        ctx.beginPath();
+        ctx.arc(-4, -38, 23, Math.PI, 0);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+
+      case 'tulipPot': {
+        ctx.fillStyle = '#e07a5f';
+        ctx.beginPath();
+        ctx.moveTo(-34, -60);
+        ctx.lineTo(34, -60);
+        ctx.lineTo(26, 0);
+        ctx.lineTo(-26, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#f28482';
+        roundRectPath(ctx, -38, -70, 76, 15, 5);
+        ctx.fill();
+
+        const offsets = [-19, 0, 19];
+        const tCols = ['#ff595e', '#ffca3a', '#ff8fab'];
+        offsets.forEach((ox, idx) => {
+          const h = excited ? 55 + idx * 5 : 36;
+          ctx.strokeStyle = '#52b788';
+          ctx.lineWidth = 5.5;
+          ctx.beginPath();
+          ctx.moveTo(ox, -70);
+          ctx.lineTo(ox * 1.2, -70 - h);
+          ctx.stroke();
+          ctx.fillStyle = tCols[idx];
+          ctx.beginPath();
+          ctx.arc(ox * 1.2, -70 - h, excited ? 17 : 11, 0, Math.PI * 2);
+          ctx.fill();
+        });
+        break;
+      }
+
+      case 'bubbleMaker': {
+        ctx.fillStyle = '#80ed99';
+        roundRectPath(ctx, -40, -90, 80, 90, 26);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(-21, -96, 16, 0, Math.PI * 2);
+        ctx.arc(21, -96, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-21, -96, 9.5, 0, Math.PI * 2);
+        ctx.arc(21, -96, 9.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2b2d42';
+        ctx.beginPath();
+        ctx.arc(-21, -96, 4.8, 0, Math.PI * 2);
+        ctx.arc(21, -96, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ff758f';
+        ctx.beginPath();
+        ctx.arc(0, -50, excited ? 18 : 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+        break;
+      }
+
+      case 'sandCastle': {
+        ctx.fillStyle = '#f4cb89';
+        ctx.beginPath();
+        ctx.ellipse(0, -6, 54, 16, 0, 0, Math.PI * 2);
+        ctx.fill();
+        roundRectPath(ctx, -38, -64, 76, 58, 6);
+        ctx.fill();
+        roundRectPath(ctx, -20, -100, 40, 42, 6);
+        ctx.fill();
+        ctx.fillStyle = '#bc6c25';
+        ctx.beginPath();
+        ctx.arc(0, -14, 13, Math.PI, 0);
+        ctx.fill();
+        ctx.strokeStyle = '#e63946';
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -100);
+        ctx.lineTo(0, -130);
+        ctx.stroke();
+        ctx.fillStyle = '#ef476f';
+        ctx.beginPath();
+        ctx.moveTo(0, -130);
+        ctx.lineTo(25, -121);
+        ctx.lineTo(0, -112);
+        ctx.fill();
+        if (excited) {
+          ctx.strokeStyle = '#4cc9f0';
+          ctx.lineWidth = 4.5;
+          ctx.beginPath();
+          ctx.moveTo(0, -100);
+          ctx.quadraticCurveTo(-24, -140, -36, -106);
+          ctx.moveTo(0, -100);
+          ctx.quadraticCurveTo(24, -140, 36, -106);
+          ctx.stroke();
+        }
+        break;
+      }
+
+      case 'pinwheel': {
+        ctx.fillStyle = '#9c6644';
+        ctx.fillRect(-5.5, -110, 11, 110);
+        ctx.save();
+        ctx.translate(0, -110);
+        ctx.rotate(globalTime * (excited ? 15 : 2.8));
+        const pCols = ['#ff595e', '#ffca3a', '#8ac926', '#1982c4'];
+        for (let i = 0; i < 4; i++) {
+          ctx.rotate(Math.PI * 0.5);
+          ctx.fillStyle = pCols[i];
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(30, -13);
+          ctx.lineTo(26, 17);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
+
+      case 'lantern': {
+        const glowR = 58 + Math.sin(globalTime * 4) * 6 + (excited ? 20 : 0);
+        const rg = ctx.createRadialGradient(0, -72, 6, 0, -72, glowR);
+        rg.addColorStop(0, 'rgba(255, 224, 102, 0.78)');
+        rg.addColorStop(1, 'rgba(255, 224, 102, 0)');
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(0, -72, glowR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#4a4e69';
+        roundRectPath(ctx, -32, -18, 64, 18, 6);
+        ctx.fill();
+        ctx.fillStyle = '#fff3b0';
+        roundRectPath(ctx, -26, -92, 52, 74, 12);
+        ctx.fill();
+        ctx.fillStyle = '#4a4e69';
+        ctx.beginPath();
+        ctx.moveTo(-34, -92);
+        ctx.lineTo(0, -124);
+        ctx.lineTo(34, -92);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+
+      case 'telescope': {
+        ctx.strokeStyle = '#9c6644';
+        ctx.lineWidth = 6.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0, -70);
+        ctx.lineTo(-30, 0);
+        ctx.moveTo(0, -70);
+        ctx.lineTo(30, 0);
+        ctx.moveTo(0, -70);
+        ctx.lineTo(0, 0);
+        ctx.stroke();
+
+        ctx.save();
+        ctx.translate(0, -78);
+        ctx.rotate(excited ? -0.52 : -0.32);
+        ctx.fillStyle = '#ffd166';
+        roundRectPath(ctx, -40, -15, 82, 28, 8);
+        ctx.fill();
+        ctx.fillStyle = '#f4a261';
+        ctx.fillRect(28, -18, 17, 34);
+        ctx.restore();
+        break;
+      }
+
+      case 'musicBox': {
+        ctx.fillStyle = '#9d4edd';
+        roundRectPath(ctx, -42, -68, 84, 68, 10);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 3.5;
+        ctx.strokeRect(-35, -60, 70, 54);
+        drawStarShape(0, -33, 15, 6.5, '#ffd166');
+
+        if (excited) {
+          ctx.fillStyle = '#7b2cbf';
+          roundRectPath(ctx, -42, -110, 84, 42, 8);
+          ctx.fill();
+          const spinX = Math.sin(globalTime * 8) * 7;
+          drawStarShape(spinX, -86, 17, 7.5, '#fff3b0');
+        } else {
+          ctx.fillStyle = '#c77dff';
+          roundRectPath(ctx, -44, -80, 88, 16, 6);
+          ctx.fill();
+        }
+        break;
+      }
+
+      case 'cloudPillow': {
+        const hover = Math.sin(globalTime * 2.6) * 5;
+        ctx.translate(0, hover);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-26, -36, 26, 0, Math.PI * 2);
+        ctx.arc(0, -46, 32, 0, Math.PI * 2);
+        ctx.arc(28, -36, 26, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(-14, -58, 15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-8, -62, 12, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+
+      case 'planetarium': {
+        ctx.fillStyle = '#3c096c';
+        roundRectPath(ctx, -34, -26, 68, 26, 8);
+        ctx.fill();
+        const pg = ctx.createRadialGradient(-10, -80, 6, 0, -70, 44);
+        pg.addColorStop(0, '#90e0ef');
+        pg.addColorStop(1, '#3a0ca3');
+        ctx.fillStyle = pg;
+        ctx.beginPath();
+        ctx.arc(0, -70, 42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 4.5;
+        ctx.beginPath();
+        ctx.ellipse(0, -70, 55, 14, -0.25, 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Large, Crystal-Clear Chain Projectiles (Ice Cube -> Penguin, Toast -> Honey!)
+  // =========================================================================
+  function drawSingleProjectileIcon(kind, upgraded, scale = 1) {
+    ctx.save();
+    ctx.scale(scale, scale);
+
+    switch (kind) {
+      case 'ice': {
+        // Big glossy translucent 3D Ice Cube + trailing mini cube!
+        ctx.fillStyle = '#a8e6ff';
+        roundRectPath(ctx, -20, -20, 40, 40, 9);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3.5;
+        ctx.stroke();
+        // Specular shine
+        ctx.fillStyle = '#ffffff';
+        roundRectPath(ctx, -13, -13, 12, 10, 3);
+        ctx.fill();
+        break;
+      }
+      case 'snowCrystal':
+      case 'starDust':
+      case 'shootingStar': {
+        drawStarShape(0, 0, upgraded ? 24 : 19, 9, kind === 'snowCrystal' ? '#72efdd' : '#ffb703');
+        drawStarShape(0, 0, 10, 4.5, '#ffffff');
+        break;
+      }
+      case 'rainbowWind':
+      case 'breeze': {
+        ctx.strokeStyle = upgraded ? '#ff6b81' : '#38b6ff';
+        ctx.lineWidth = 6;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.arc(0, 0, 18, 0, Math.PI * 1.5);
+        ctx.stroke();
+        break;
+      }
+      case 'toast':
+      case 'honeyToast': {
+        ctx.fillStyle = '#d98a3c';
+        roundRectPath(ctx, -20, -20, 40, 38, 8);
+        ctx.fill();
+        ctx.fillStyle = '#fae1c3';
+        roundRectPath(ctx, -15, -15, 30, 28, 5);
+        ctx.fill();
+        if (kind === 'honeyToast') {
+          ctx.fillStyle = '#ffb703';
+          ctx.beginPath();
+          ctx.arc(0, -1, 12, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case 'honeyDrop': {
+        ctx.fillStyle = '#ffb703';
+        ctx.beginPath();
+        ctx.moveTo(0, -20);
+        ctx.quadraticCurveTo(18, 0, 0, 18);
+        ctx.quadraticCurveTo(-18, 0, 0, -20);
+        ctx.fill();
+        ctx.fillStyle = '#fff3b0';
+        ctx.beginPath();
+        ctx.arc(-5, -2, 4, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'whipCream':
+      case 'dreamSheep': {
+        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(-9, 2, 13, 0, Math.PI * 2);
+        ctx.arc(9, 2, 13, 0, Math.PI * 2);
+        ctx.arc(0, -9, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        break;
+      }
+      case 'waterDrops': {
+        ctx.fillStyle = '#38b6ff';
+        ctx.beginPath();
+        ctx.arc(-9, 2, 10, 0, Math.PI * 2);
+        ctx.arc(9, -6, 12, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(6, -9, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'flowerButterfly':
+      case 'petal': {
+        ctx.fillStyle = '#ff6b81';
+        ctx.beginPath();
+        ctx.arc(-9, -4, 11, 0, Math.PI * 2);
+        ctx.arc(9, -4, 11, 0, Math.PI * 2);
+        ctx.fill();
+        drawStarShape(0, 0, 10, 4.5, '#ffd166');
+        break;
+      }
+      case 'magicBubble':
+      case 'flowerBubble': {
+        ctx.fillStyle = 'rgba(168, 230, 255, 0.78)';
+        ctx.beginPath();
+        ctx.arc(0, 0, 20, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        break;
+      }
+      default: {
+        drawStarShape(0, 0, 19, 8, '#ffb703');
+        break;
+      }
+    }
+
+    ctx.restore();
+  }
+
+  function drawProjectiles() {
+    for (let i = 0; i < projectiles.length; i++) {
+      const p = projectiles[i];
+      const u = Math.min(1, Math.max(0, p.t));
+      const x = p.sx + (p.tx - p.sx) * u;
+      const arc = Math.sin(u * Math.PI) * 92;
+      const y = p.sy + (p.ty - p.sy) * u - arc;
+
+      // Sparkling flight arc trail so eyes easily track the flying item!
+      for (let tIdx = 0; tIdx < p.trail.length; tIdx++) {
+        const tp = p.trail[tIdx];
+        const ratio = (tIdx + 1) / p.trail.length;
+        ctx.fillStyle = `rgba(255, 255, 255, ${ratio * 0.7})`;
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, ratio * 9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.fillStyle = 'rgba(255, 240, 150, 0.45)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 32, 0, Math.PI * 2);
+      ctx.fill();
+      drawSingleProjectileIcon(p.kind, p.upgraded, 1.15);
+      ctx.restore();
+    }
+  }
+
+  function drawParticles() {
+    for (let i = 0; i < particles.length; i++) {
+      const pt = particles[i];
+      const alpha = Math.max(0, Math.min(1, pt.life / pt.maxLife));
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(pt.x, pt.y);
+
+      if (pt.kind === 'iceCubeMini') {
+        ctx.fillStyle = '#caf0f8';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        roundRectPath(ctx, -pt.size * 0.5, -pt.size * 0.5, pt.size, pt.size, 3);
+        ctx.fill();
+        ctx.stroke();
+      } else if (pt.kind === 'bubble') {
+        ctx.fillStyle = 'rgba(202, 240, 248, 0.6)';
+        ctx.beginPath();
+        ctx.arc(0, 0, pt.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+        if (pt.snowInside) {
+          drawStarShape(0, 0, pt.size * 0.5, pt.size * 0.22, '#ffffff');
+        } else if (pt.flowerInside) {
+          ctx.fillStyle = '#ff7597';
+          ctx.beginPath();
+          ctx.arc(0, 0, pt.size * 0.35, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (pt.kind === 'heart') {
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(-5, -3, 6, 0, Math.PI * 2);
+        ctx.arc(5, -3, 6, 0, Math.PI * 2);
+        ctx.moveTo(-10, 0);
+        ctx.lineTo(0, 11);
+        ctx.lineTo(10, 0);
+        ctx.fill();
+      } else if (pt.kind === 'sheep') {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(-10, 0, 11, 0, Math.PI * 2);
+        ctx.arc(0, -6, 13, 0, Math.PI * 2);
+        ctx.arc(10, 0, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#6d597a';
+        ctx.beginPath();
+        ctx.arc(14, -2, 7, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pt.kind === 'confetti' || pt.kind === 'petalFloat') {
+        ctx.rotate(globalTime * 4 + i);
+        ctx.fillStyle = pt.color;
+        roundRectPath(ctx, -pt.size * 0.5, -pt.size * 0.5, pt.size, pt.size * 0.7, 3);
+        ctx.fill();
+      } else {
+        drawStarShape(0, 0, pt.size, pt.size * 0.45, pt.color);
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================================
+  // FIX (2): Slim, Bright Cream Top & Bottom Strips + Growing Picture Cards!
+  // NO dark bands, NO empty dotted placeholder circles!
+  // Each unlocked combination appears as a crisp illustrated rectangular card
+  // clearly showing the two connected objects AND the flying item between them!
+  // =========================================================================
+  function drawCombinationCard(def, cx, cy, cardW, cardH) {
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Soft card drop shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
+    roundRectPath(ctx, -cardW * 0.5 + 2, -cardH * 0.5 + 3, cardW, cardH, 14);
+    ctx.fill();
+
+    // Bright pastel card background
+    ctx.fillStyle = def.bg;
+    roundRectPath(ctx, -cardW * 0.5, -cardH * 0.5, cardW, cardH, 14);
+    ctx.fill();
+
+    ctx.strokeStyle = def.isMega ? '#ffb703' : def.border;
+    ctx.lineWidth = def.isMega ? 4.5 : 3;
+    ctx.stroke();
+
+    // Draw the two touching objects side-by-side inside the picture card!
+    const objScale = (cardH / 76) * 0.36;
+    const baseObjY = cardH * 0.36;
+    drawConnectableObject(def.left, -cardW * 0.24, baseObjY, null, objScale);
+    drawConnectableObject(def.right, cardW * 0.24, baseObjY, null, objScale);
+
+    // Draw the flying chain item arcing across the top center of the card!
+    const flyScale = (cardH / 76) * 0.52;
+    ctx.save();
+    ctx.translate(0, -cardH * 0.18);
+    drawSingleProjectileIcon(def.flyKind || 'starDust', def.isMega, flyScale);
+    ctx.restore();
+
+    if (def.isMega) {
+      drawStarShape(cardW * 0.36, -cardH * 0.32, cardH * 0.14, cardH * 0.06, '#ffb703');
+    }
+
+    ctx.restore();
+  }
+
+  function drawYarnBall(x, y, r, color, rot = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(-r * 0.2, -r * 0.1, r * 0.75, -0.6, 1.4);
+    ctx.moveTo(-r * 0.7, r * 0.3);
+    ctx.quadraticCurveTo(0, -r * 0.2, r * 0.7, r * 0.3);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSlimBrightTopBar() {
+    const def = STAGE_DEFS[currentStageIdx];
+    // Slim, bright warm-ivory header strip (only 60px tall!)
+    ctx.fillStyle = def.barBg;
+    roundRectPath(ctx, 18, 6, LOGICAL_W - 36, 56, 20);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 4 Time-of-Day Stage Buttons (Bright colorful icons)
+    const tabBgs = ['#fff3bf', '#d8f3dc', '#ffe5d9', '#dfe7fd'];
+    const tabBorders = ['#ffb703', '#52b788', '#ff6b6b', '#5e60ce'];
+
+    for (let i = 0; i < 4; i++) {
+      const tx = 76 + i * 88;
+      const ty = 34;
+      const unlocked = isStageUnlocked(i);
+      const active = i === currentStageIdx;
+
+      ctx.save();
+      ctx.translate(tx, ty);
+      if (active) {
+        const s = 1.1 + Math.sin(globalTime * 4) * 0.03;
+        ctx.scale(s, s);
+      }
+
+      ctx.fillStyle = unlocked ? tabBgs[i] : '#f1ede6';
+      ctx.beginPath();
+      ctx.arc(0, 0, 23, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = active ? tabBorders[i] : 'rgba(0,0,0,0.1)';
+      ctx.lineWidth = active ? 4 : 2;
+      ctx.stroke();
+
+      if (!unlocked) {
+        // Cute pastel gift icon
+        ctx.fillStyle = '#ff8fab';
+        roundRectPath(ctx, -10, -8, 20, 16, 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.fillRect(-2, -8, 4, 16);
+        ctx.fillRect(-10, -1, 20, 4);
+      } else if (i === 0) {
+        // Morning Sun
+        ctx.fillStyle = '#ffb703';
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffb703';
+        ctx.lineWidth = 2.5;
+        for (let a = 0; a < 8; a++) {
+          const ang = (Math.PI * a) / 4;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(ang) * 13, Math.sin(ang) * 13);
+          ctx.lineTo(Math.cos(ang) * 17, Math.sin(ang) * 17);
+          ctx.stroke();
+        }
+      } else if (i === 1) {
+        // Noon Kitchen Pancake
+        ctx.fillStyle = '#e09f3e';
+        ctx.beginPath();
+        ctx.ellipse(0, 3, 13, 7, 0, 0, Math.PI * 2);
+        ctx.ellipse(0, -3, 11, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffb703';
+        ctx.beginPath();
+        ctx.arc(0, -5, 4, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (i === 2) {
+        // Evening Sunset Tulip
+        ctx.fillStyle = '#ff595e';
+        ctx.beginPath();
+        ctx.arc(0, -4, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#52b788';
+        ctx.fillRect(-2, 5, 4, 9);
+      } else {
+        // Night Crescent Moon
+        ctx.fillStyle = '#5e60ce';
+        ctx.beginPath();
+        ctx.arc(0, 0, 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(-1, 0, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#5e60ce';
+        ctx.beginPath();
+        ctx.arc(4, -3, 8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // Center Visual Day-Night Cycle Ribbon (shows smooth flow Morning -> Noon -> Evening -> Night)
+    const barX = 455;
+    const barW = 540;
+    const barY = 22;
+    const barH = 24;
+    const skyGrad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
+    skyGrad.addColorStop(0, '#90e0ef');
+    skyGrad.addColorStop(0.33, '#a8e6cf');
+    skyGrad.addColorStop(0.66, '#ffaaa5');
+    skyGrad.addColorStop(1, '#5e60ce');
+    ctx.fillStyle = skyGrad;
+    roundRectPath(ctx, barX, barY, barW, barH, 12);
+    ctx.fill();
+
+    const cycleProg = (currentStageIdx + Math.min(1, autoCycleTimer / AUTO_STAGE_INTERVAL)) / 4;
+    const markerX = barX + 16 + cycleProg * (barW - 32);
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(markerX, barY + barH * 0.5, 14, 0, Math.PI * 2);
+    ctx.fill();
+    drawStarShape(markerX, barY + barH * 0.5, 9, 4, '#ffb703');
+
+    // Unfold-All Button (Top-Right)
+    ctx.save();
+    ctx.translate(1126, 34);
+    ctx.fillStyle = '#90e0ef';
+    ctx.beginPath();
+    ctx.arc(0, 0, 23, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#1d3557';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-12, 0);
+    ctx.lineTo(12, 0);
+    ctx.moveTo(-7, -6);
+    ctx.lineTo(-13, 0);
+    ctx.lineTo(-7, 6);
+    ctx.moveTo(7, -6);
+    ctx.lineTo(13, 0);
+    ctx.lineTo(7, 6);
+    ctx.stroke();
+    ctx.restore();
+
+    // Sound Toggle Button
+    ctx.save();
+    ctx.translate(1218, 34);
+    ctx.fillStyle = soundEnabled ? '#ffd166' : '#e2e8f0';
+    ctx.beginPath();
+    ctx.arc(0, 0, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#2b2d42';
+    ctx.beginPath();
+    ctx.arc(-3, 5, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(0, -10, 3.5, 15);
+    ctx.fillRect(0, -10, 9, 4);
+    if (!soundEnabled) {
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.moveTo(-11, -11);
+      ctx.lineTo(11, 11);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawSlimBrightBottomBar() {
+    const def = STAGE_DEFS[currentStageIdx];
+
+    // Left Tray: Slim, bright cream display shelf for Collected Combination Picture Cards!
+    // NO empty dotted circles! Cards physically line up and accumulate from left to right!
+    ctx.fillStyle = def.barBg;
+    roundRectPath(ctx, 18, 810, 1020, 84, 22);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Warm wooden shelf ledge line inside tray
+    ctx.fillStyle = '#f3e5d0';
+    roundRectPath(ctx, 32, 874, 910, 10, 5);
+    ctx.fill();
+
+    // Render actually collected picture cards side-by-side!
+    const visibleCards = Math.min(collectionOrder.length, 11);
+    for (let i = 0; i < visibleCards; i++) {
+      const colId = collectionOrder[i];
+      const cDef = COLLECTION_DEFS.find((c) => c.id === colId);
+      if (cDef) {
+        const cx = 80 + i * 82;
+        const cy = 851;
+        drawCombinationCard(cDef, cx, cy, 74, 68);
+      }
+    }
+
+    // Picture Book Album Button on right end of shelf
+    ctx.save();
+    ctx.translate(992, 852);
+    ctx.fillStyle = '#ff8fab';
+    ctx.beginPath();
+    ctx.arc(0, 0, 31, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    roundRectPath(ctx, -15, -11, 14, 21, 3);
+    ctx.fill();
+    roundRectPath(ctx, 1, -11, 14, 21, 3);
+    ctx.fill();
+    drawStarShape(-8, -1, 4.5, 2, '#ffb703');
+    drawStarShape(8, -1, 4.5, 2, '#38b6ff');
+    ctx.restore();
+
+    // Right Tray: Bright cream card with Woven Yarn Basket accumulating Yarn Balls!
+    ctx.save();
+    ctx.fillStyle = def.barBg;
+    roundRectPath(ctx, 1048, 810, 214, 84, 22);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // Basket back
+    ctx.fillStyle = '#c68b59';
+    roundRectPath(ctx, 1062, 844, 186, 42, 14);
+    ctx.fill();
+
+    // Stacked colorful yarn balls
+    for (let i = 0; i < basketYarns.length; i++) {
+      const by = basketYarns[i];
+      drawYarnBall(by.x, by.y, by.r, by.color, by.rot);
+    }
+
+    // Basket woven front lip
+    ctx.fillStyle = '#e6b37e';
+    roundRectPath(ctx, 1058, 858, 194, 30, 13);
+    ctx.fill();
+    ctx.strokeStyle = '#b07d4f';
+    ctx.lineWidth = 2;
+    for (let wx = 1076; wx < 1240; wx += 22) {
+      ctx.beginPath();
+      ctx.moveTo(wx, 860);
+      ctx.lineTo(wx, 886);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawOnboardingHand(layout) {
+    if (firstFoldDone || layout.seamBoxes.length === 0 || dragState) return;
+    const sb = layout.seamBoxes[0];
+    const t = (globalTime * 0.9) % 1;
+    const hx = sb.cx + 34 - t * 92;
+    const hy = SEAM_HANDLE_Y + 22 + Math.sin(t * Math.PI) * 5;
+    const alpha = Math.sin(t * Math.PI);
+
+    ctx.save();
+    ctx.globalAlpha = 0.92 * alpha;
+    ctx.translate(hx, hy);
+    ctx.rotate(-0.25);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = '#3d2c3e';
+    ctx.lineWidth = 3;
+    roundRectPath(ctx, -10, -24, 20, 34, 10);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(2, 12, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawHelperButterfly() {
+    if (!helperButterfly.active) return;
+    ctx.save();
+    ctx.translate(helperButterfly.x, helperButterfly.y);
+    const flap = Math.abs(Math.sin(globalTime * 15));
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.ellipse(-10, -4, 14 * flap, 18, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(10, -4, 14 * flap, 18, 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff6b81';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 4, 13, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawGalleryModal() {
+    if (!galleryOpen) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(40, 32, 56, 0.52)';
+    ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+
+    ctx.fillStyle = '#fffdf8';
+    roundRectPath(ctx, 140, 105, 1000, 690, 32);
+    ctx.fill();
+    ctx.strokeStyle = '#ff8fab';
+    ctx.lineWidth = 7;
+    ctx.stroke();
+
+    for (let i = 0; i < COLLECTION_DEFS.length; i++) {
+      const def = COLLECTION_DEFS[i];
+      const col = i % 5;
+      const row = Math.floor(i / 5);
+      const cx = 290 + col * 175;
+      const cy = 225 + row * 145;
+
+      if (unlockedCollections.has(def.id)) {
+        drawCombinationCard(def, cx, cy, 146, 114);
+      } else {
+        // Soft pastel card silhouette (NOT dotted circles)
+        ctx.fillStyle = '#f3eff7';
+        roundRectPath(ctx, cx - 70, cy - 54, 140, 108, 14);
+        ctx.fill();
+        drawStarShape(cx, cy, 16, 7, '#dcd3e8');
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // Master Render Loop
+  // =========================================================================
+  function render() {
+    const ww = canvas.width / dpr;
+    const wh = canvas.height / dpr;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    const def = STAGE_DEFS[currentStageIdx];
+    ctx.fillStyle = def.outerBg;
+    ctx.fillRect(0, 0, ww, wh);
+
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    // Bright pastel fabric craft-table mat behind the shrinkable room
+    ctx.fillStyle = def.outerBg;
+    ctx.fillRect(-200, -200, LOGICAL_W + 400, LOGICAL_H + 400);
+
+    const layout = computeRoomLayout(currentStageIdx);
+    const st = stageStates[currentStageIdx];
+
+    // Soft room shadow showing physical room compression
+    ctx.fillStyle = 'rgba(30, 25, 50, 0.14)';
+    roundRectPath(
+      ctx,
+      layout.startX - 8,
+      ROOM_TOP + 6,
+      layout.totalW + 16,
+      FLOOR_BOTTOM - ROOM_TOP + 6,
+      20
+    );
+    ctx.fill();
+
+    // 1. Item Zones' Wall & Floor
+    for (let i = 0; i < layout.itemBoxes.length; i++) {
+      const ib = layout.itemBoxes[i];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(ib.x - 0.6, ROOM_TOP, ib.w + 1.2, FLOOR_BOTTOM - ROOM_TOP);
+      ctx.clip();
+      ctx.translate(ib.x, 0);
+      drawWallAndFloorBase(def, ib.w + 1.2);
+      ctx.restore();
+    }
+
+    // 2. Seam Zones (Thick dotted sewing lines, inward arrow guides & accordion fold!)
+    for (let i = 0; i < layout.seamBoxes.length; i++) {
+      drawSeamSegment(currentStageIdx, layout.seamBoxes[i], st.seams[i]);
+    }
+
+    // Room-wide Rainbow / Aurora celebrations
+    if (roomEffects.rainbowTimer > 0) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.75, roomEffects.rainbowTimer * 0.4);
+      ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#6a4c93'].forEach((rc, idx) => {
+        ctx.strokeStyle = rc;
+        ctx.lineWidth = 11;
+        ctx.beginPath();
+        ctx.arc(LOGICAL_W * 0.5, 580, 390 - idx * 12, Math.PI, 0);
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+    if (roomEffects.auroraTimer > 0) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.55, roomEffects.auroraTimer * 0.3);
+      const ag = ctx.createLinearGradient(layout.startX, 100, layout.endX, 320);
+      ag.addColorStop(0, '#72efdd');
+      ag.addColorStop(0.5, '#80ed99');
+      ag.addColorStop(1, '#c77dff');
+      ctx.fillStyle = ag;
+      ctx.beginPath();
+      ctx.moveTo(layout.startX, 220);
+      for (let ax = layout.startX; ax <= layout.endX; ax += 40) {
+        ctx.lineTo(ax, 160 + Math.sin(globalTime * 2.5 + ax * 0.015) * 34);
+      }
+      ctx.lineTo(layout.endX, 290);
+      ctx.lineTo(layout.startX, 290);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Trim edges framing left & right ends of the room
+    [-1, 1].forEach((side) => {
+      const ex = side === -1 ? layout.startX : layout.endX;
+      ctx.fillStyle = def.trimColor;
+      roundRectPath(ctx, ex - 7, ROOM_TOP - 2, 14, FLOOR_BOTTOM - ROOM_TOP + 4, 7);
+      ctx.fill();
+    });
+
+    // 3. Large Connectable Objects (Fridge, Penguin TV, Toaster, Honey, etc.)
+    for (let i = 0; i < layout.itemBoxes.length; i++) {
+      const ib = layout.itemBoxes[i];
+      const item = st.items[i];
+      drawConnectableObject(item.type, ib.cx, OBJECT_BASE_Y, item);
+
+      if (i < layout.seamBoxes.length && st.seams[i].isClosed) {
+        const touchX = ib.x + ib.w + 2;
+        const pulseR = 14 + Math.sin(globalTime * 6 + i) * 3;
+        drawStarShape(touchX, 575, pulseR, pulseR * 0.45, '#ffb703');
+      }
+    }
+
+    // 4. Visible Chain Projectiles (Ice -> Penguin, Toast -> Honey, etc.) & Particles
+    drawProjectiles();
+    drawParticles();
+    drawHelperButterfly();
+    drawOnboardingHand(layout);
+
+    // 5. Slim, Bright Top & Bottom UI Bars
+    drawSlimBrightTopBar();
+    drawSlimBrightBottomBar();
+
+    // 6. Flying Yarn Balls & Flying Illustrated Combo Cards
+    for (let i = 0; i < flyingYarns.length; i++) {
+      const fy = flyingYarns[i];
+      if (fy.t < 0) continue;
+      const u = Math.min(1, fy.t);
+      const x = fy.sx + (fy.tx - fy.sx) * u;
+      const y = fy.sy + (fy.ty - fy.sy) * u - Math.sin(u * Math.PI) * 140;
+      drawYarnBall(x, y, fy.radius, fy.color, u * 8);
+    }
+
+    for (let i = 0; i < flyingCards.length; i++) {
+      const fc = flyingCards[i];
+      const u = Math.min(1, fc.t);
+      const x = fc.sx + (fc.tx - fc.sx) * u;
+      const y = fc.sy + (fc.ty - fc.sy) * u - Math.sin(u * Math.PI) * 130;
+      const cw = 136 * (1 - u) + 74 * u;
+      const ch = 112 * (1 - u) + 68 * u;
+      drawCombinationCard(fc.def, x, y, cw, ch);
+    }
+
+    // 7. Big Center Discovery Card Popup
+    if (popupBadge && popupBadge.timer > 0) {
+      ctx.save();
+      ctx.translate(LOGICAL_W * 0.5, 430);
+      ctx.scale(popupBadge.scale, popupBadge.scale);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      roundRectPath(ctx, -135, -108, 270, 216, 30);
+      ctx.fill();
+      drawCombinationCard(popupBadge.def, 0, 0, 236, 184);
+      ctx.restore();
+    }
+
+    // 8. Picture Book Modal
+    drawGalleryModal();
+
+    if (stageTransitionAlpha > 0) {
+      ctx.fillStyle = `rgba(255, 252, 245, ${stageTransitionAlpha * 0.42})`;
+      ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+    }
+
+    ctx.restore();
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTimestamp) / 1000));
+    lastTimestamp = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
