@@ -1,0 +1,2629 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>譲り合いすぎて折り畳まれる一本橋</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    position: fixed;
+    inset: 0;
+    background: #1c2541;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // iPad Pro 2020 横画面比率に最適化しつつフルブリード描画する論理座標
+  const W = 1200;
+  const H = 850;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    canvas.width = Math.floor(vw * dpr);
+    canvas.height = Math.floor(vh * dpr);
+    viewScale = Math.min(vw / W, vh / H);
+    viewOffsetX = (vw - W * viewScale) * 0.5;
+    viewOffsetY = (vh - H * viewScale) * 0.5;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  document.addEventListener('touchmove', (e) => { e.preventDefault(); }, { passive: false });
+  document.addEventListener('gesturestart', (e) => { e.preventDefault(); }, { passive: false });
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+
+  function lerpColor(hex1, hex2, t) {
+    const c1 = parseInt(hex1.slice(1), 16);
+    const c2 = parseInt(hex2.slice(1), 16);
+    const r = Math.round(lerp((c1 >> 16) & 255, (c2 >> 16) & 255, t));
+    const g = Math.round(lerp((c1 >> 8) & 255, (c2 >> 8) & 255, t));
+    const b = Math.round(lerp(c1 & 255, c2 & 255, t));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  // =========================================================================
+  // Web Audio API シンセサイザー（外部音源ゼロ・優しい和風マリンバ＆効果音）
+  // =========================================================================
+  let audioCtx = null;
+  let soundEnabled = true;
+  let bgmTimer = 0;
+  let bgmStep = 0;
+
+  function ensureAudio() {
+    if (!soundEnabled) return;
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    } catch (err) {}
+  }
+
+  function playTone(freq, duration, type = 'sine', gainVal = 0.10, slideFreq = null, delay = 0) {
+    if (!soundEnabled || !audioCtx) return;
+    try {
+      const now = audioCtx.currentTime + delay;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideFreq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, slideFreq), now + duration);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(gainVal, now + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch (e) {}
+  }
+
+  const PENTA_NOTES = [261.63, 293.66, 329.63, 392.00, 440.00, 523.25, 587.33, 659.25, 783.99, 880.00];
+
+  function playBowSound(step, isRival = false) {
+    const idx = clamp(step, 0, PENTA_NOTES.length - 1);
+    const base = PENTA_NOTES[idx] * (isRival ? 1.12 : 1.0);
+    playTone(base * 1.32, 0.15, 'triangle', 0.13, base * 0.85, 0);
+    playTone(base, 0.21, 'sine', 0.12, base * 1.16, 0.045);
+    if (step >= 4) {
+      playTone(base * 0.74, 0.24, 'sine', 0.10, base * 1.38, 0.075);
+    }
+  }
+
+  function playBirdSound() {
+    playTone(1150, 0.07, 'sine', 0.06, 1520, 0);
+    playTone(1350, 0.09, 'sine', 0.06, 1720, 0.08);
+  }
+
+  function playSplashSound() {
+    playTone(390, 0.13, 'sine', 0.07, 730, 0);
+    playTone(610, 0.11, 'triangle', 0.05, 290, 0.05);
+  }
+
+  function playRollFanfare() {
+    const notes = [523.25, 587.33, 659.25, 783.99, 1046.50];
+    notes.forEach((n, i) => {
+      playTone(n, 0.25, 'triangle', 0.12, n * 1.02, i * 0.075);
+      playTone(n * 0.5, 0.25, 'sine', 0.07, null, i * 0.075);
+    });
+  }
+
+  function playPopSound(pitch = 1.0) {
+    playTone(320 * pitch, 0.13, 'sine', 0.13, 680 * pitch, 0);
+  }
+
+  function updateAmbientBGM(dt, phaseIndex) {
+    if (!soundEnabled || !audioCtx || audioCtx.state !== 'running') return;
+    bgmTimer += dt;
+    const interval = phaseIndex === 3 ? 0.88 : (phaseIndex === 1 ? 0.52 : 0.68);
+    if (bgmTimer >= interval) {
+      bgmTimer = 0;
+      const pattern = [0, 2, 4, 5, 4, 2, 3, 1, 0, 4, 7, 5];
+      const noteIdx = pattern[bgmStep % pattern.length];
+      bgmStep++;
+      const octave = phaseIndex === 3 ? 1.5 : (phaseIndex === 2 ? 0.75 : 1.0);
+      playTone(PENTA_NOTES[noteIdx] * octave, 0.42, 'sine', 0.024, null, 0);
+    }
+  }
+
+  // =========================================================================
+  // 動物データ（全10種類：橋の上の動物8種以上を満たす）
+  // =========================================================================
+  const ANIMALS = [
+    { id: 'bear',     bodyColor: '#8d5b3c', bellyColor: '#dfc3a3', earColor: '#6f4329', innerEar: '#e8a598', cheekColor: '#f28b82', pitch: 0.85 },
+    { id: 'rabbit',   bodyColor: '#fff6f8', bellyColor: '#ffffff', earColor: '#fff0f5', innerEar: '#ffb3c6', cheekColor: '#ff8fab', pitch: 1.25 },
+    { id: 'tanuki',   bodyColor: '#9c7e65', bellyColor: '#e8d8c3', earColor: '#4a3728', innerEar: '#d4a373', cheekColor: '#f4978e', pitch: 0.95 },
+    { id: 'fox',      bodyColor: '#ee893f', bellyColor: '#fff3e2', earColor: '#3d2b24', innerEar: '#ffd6a5', cheekColor: '#ff758f', pitch: 1.12 },
+    { id: 'panda',    bodyColor: '#f9f9fb', bellyColor: '#ffffff', earColor: '#2b2d42', innerEar: '#555b6e', cheekColor: '#ff9ebb', pitch: 0.90 },
+    { id: 'penguin',  bodyColor: '#436185', bellyColor: '#f8f9fa', earColor: '#436185', innerEar: '#ffd166', cheekColor: '#ff8fa3', pitch: 1.18 },
+    { id: 'capybara', bodyColor: '#b58456', bellyColor: '#d6ad83', earColor: '#7f5539', innerEar: '#ddb892', cheekColor: '#f29e8e', pitch: 0.78 },
+    { id: 'shiba',    bodyColor: '#d98341', bellyColor: '#fff5e4', earColor: '#c46d2d', innerEar: '#ffe3c8', cheekColor: '#ff8c94', pitch: 1.08 },
+    { id: 'hedgehog', bodyColor: '#e6ccb2', bellyColor: '#f7ede2', earColor: '#b08968', innerEar: '#f4acb7', cheekColor: '#ff8fa3', pitch: 1.32 },
+    { id: 'otter',    bodyColor: '#7f5a47', bellyColor: '#d8c2b0', earColor: '#5e4031', innerEar: '#b58e7a', cheekColor: '#f4978e', pitch: 1.15 }
+  ];
+
+  // 短い遊びでも次々新しいペアに出会える進行リスト（初回は必ずクマ×ウサギ！）
+  const PAIR_QUEUE = [
+    [0, 1], // クマ × ウサギ
+    [2, 3], // タヌキ × キツネ
+    [4, 5], // パンダ × ペンギン
+    [7, 6], // シバ犬 × カピバラ
+    [8, 9], // ハリネズミ × カワウソ
+    [1, 4], // ウサギ × パンダ
+    [0, 7], // クマ × シバ犬
+    [3, 9], // キツネ × カワウソ
+    [6, 8], // カピバラ × ハリネズミ
+    [2, 5]  // タヌキ × ペンギン
+  ];
+
+  // =========================================================================
+  // 時間帯（4段階：短い遊びでも朝→昼→夕方→夜へ届くテンポ）・2種の蓄積
+  // =========================================================================
+  // 0:朝の橋, 1:昼の混雑, 2:夕方の長い影, 3:夜の提灯ライト
+  let worldTime = 0.08;
+
+  // 溜まるもの1：すれ違えた回数の星
+  let starCount = 0;
+  const flyingStars = [];
+  let starBounce = 0;
+
+  // 溜まるもの2：折り畳まれた姿の小さなコレクション絵（空の丸枠は出さず、実際に溜まった絵が並ぶ！）
+  // 初手から「ここに折り畳まれた可愛い絵が溜まる」と一目でわかり、かつ空っぽの黒枠にならないよう、
+  // すれ違い達成や深いお辞儀達成で実際に折り畳まれたポーズ絵スタンプがどんどん追加されていくリスト
+  const collectedStamps = []; // { animalIdx, poseType: 'furball' | 'upside' | 'spiral', pop: 1.0, rotOffset }
+  const flyingStamps = [];    // { animalIdx, poseType, sx, sy, tx, ty, t }
+  const unlockedAnimalFlags = new Array(ANIMALS.length).fill(false);
+  const pairHistory = [];
+  let albumOpen = false;
+  let albumInspectIdx = -1;
+  let albumInspectBounce = 0;
+
+  // 修正点(3)：川の面積を少し狭め、橋と土手を低め＆大きく見やすく配置！
+  // 川は Y: 618 〜 782（高さ約164pxに引き締め、下端786〜842は細いコレクション帯）
+  const BRIDGE_LEFT = 225;
+  const BRIDGE_RIGHT = 975;
+  const BRIDGE_CENTER_X = 600;
+  const ACTOR_SCALE = 1.16; // 橋の上の主役2匹をより大きく見やすく
+
+  function getBridgeY(x) {
+    const norm = clamp((x - BRIDGE_LEFT) / (BRIDGE_RIGHT - BRIDGE_LEFT), 0, 1);
+    const arch = Math.sin(norm * Math.PI) * 58;
+    return 566 - arch;
+  }
+
+  // =========================================================================
+  // 橋と川の飾り（25個以上）・観客の鳥（8羽）と魚・水鳥（10匹＝計18匹）
+  // ＋ 修正点(3)：橋の両岸に最初から見える見物動物の群れ（左右計8匹＋蓄積でさらに増加！）
+  // =========================================================================
+  const POST_XS = [255, 385, 510, 690, 815, 945];
+  const LANTERN_XS = [295, 420, 535, 665, 780, 905];
+  const lanterns = LANTERN_XS.map((lx, i) => ({
+    x: lx,
+    phase: i * 1.1,
+    swing: 0,
+    tapGlow: 0
+  }));
+
+  const pinwheels = [
+    { x: 222, y: getBridgeY(222) - 54, angle: 0, speed: 1.8, color1: '#ff6b6b', color2: '#ffd166' },
+    { x: 978, y: getBridgeY(978) - 54, angle: 1.2, speed: 1.8, color1: '#4ecdc4', color2: '#ffe66d' }
+  ];
+
+  let waterwheelAngle = 0;
+
+  // 川を少し狭めた分、睡蓮・岩・魚・アヒルを Y: 632〜762 の川面に凝縮配置
+  const lilyPads = [
+    { x: 265, y: 695, r: 25, hasFlower: true,  flowerColor: '#ff9ebb', phase: 0.2 },
+    { x: 445, y: 742, r: 22, hasFlower: false, flowerColor: '#ffb3c6', phase: 1.5 },
+    { x: 765, y: 735, r: 26, hasFlower: true,  flowerColor: '#ffd6e0', phase: 2.8 },
+    { x: 935, y: 692, r: 23, hasFlower: true,  flowerColor: '#ff9ebb', phase: 4.1 }
+  ];
+
+  const riverRocks = [
+    { x: 180, y: 732, rx: 34, ry: 17 },
+    { x: 530, y: 702, rx: 25, ry: 13 },
+    { x: 675, y: 752, rx: 30, ry: 15 },
+    { x: 1025, y: 728, rx: 36, ry: 18 }
+  ];
+
+  const clouds = [
+    { x: 150, y: 112, scale: 1.05, speed: 12 },
+    { x: 440, y: 82,  scale: 0.85, speed: 8 },
+    { x: 750, y: 125, scale: 1.15, speed: 14 },
+    { x: 1020, y: 92, scale: 0.90, speed: 10 },
+    { x: 1310, y: 118, scale: 1.00, speed: 11 }
+  ];
+
+  // 観客の小鳥たち 8羽
+  const birds = [
+    { x: 92,  y: 340, body: '#f4a261', wing: '#e76f51', dir: 1,  bow: 0, targetBow: 0, hop: 0, phase: 0.1 },
+    { x: 152, y: 312, body: '#90be6d', wing: '#43aa8b', dir: 1,  bow: 0, targetBow: 0, hop: 0, phase: 1.3 },
+    { x: 385, y: getBridgeY(385) - 68, body: '#4cc9f0', wing: '#4361ee', dir: 1,  bow: 0, targetBow: 0, hop: 0, phase: 2.0 },
+    { x: 510, y: getBridgeY(510) - 68, body: '#ffafcc', wing: '#ff8fab', dir: 1,  bow: 0, targetBow: 0, hop: 0, phase: 2.8 },
+    { x: 690, y: getBridgeY(690) - 68, body: '#ffd166', wing: '#f8961e', dir: -1, bow: 0, targetBow: 0, hop: 0, phase: 3.6 },
+    { x: 815, y: getBridgeY(815) - 68, body: '#f8f9fa', wing: '#ced4da', dir: -1, bow: 0, targetBow: 0, hop: 0, phase: 4.4 },
+    { x: 1048, y: 320, body: '#90be6d', wing: '#577590', dir: -1, bow: 0, targetBow: 0, hop: 0, phase: 5.1 },
+    { x: 1112, y: 350, body: '#b5838d', wing: '#6d6875', dir: -1, bow: 0, targetBow: 0, hop: 0, phase: 5.9, isOwl: true }
+  ];
+
+  // 川の魚 8匹 ＋ アヒル親子 2羽 ＝ 水辺の観客 10匹（鳥8羽と合わせて18匹）
+  const fishes = [
+    { x: 280, baseY: 670, vx: 45,  color: '#ff6b6b', spot: '#ffffff', size: 17, jumpT: 0, jumpH: 0, phase: 0.0 },
+    { x: 400, baseY: 718, vx: -38, color: '#ffd166', spot: '#f77f00', size: 19, jumpT: 0, jumpH: 0, phase: 1.1 },
+    { x: 515, baseY: 682, vx: 50,  color: '#4ecdc4', spot: '#e0fbfc', size: 15, jumpT: 0, jumpH: 0, phase: 2.2 },
+    { x: 595, baseY: 742, vx: -46, color: '#ff8fab', spot: '#ffffff', size: 16, jumpT: 0, jumpH: 0, phase: 3.0 },
+    { x: 675, baseY: 675, vx: 40,  color: '#fca311', spot: '#ffffff', size: 20, jumpT: 0, jumpH: 0, phase: 3.9 },
+    { x: 785, baseY: 722, vx: -52, color: '#56cfe1', spot: '#caf0f8', size: 15, jumpT: 0, jumpH: 0, phase: 4.7 },
+    { x: 885, baseY: 686, vx: 36,  color: '#ef476f', spot: '#ffd166', size: 18, jumpT: 0, jumpH: 0, phase: 5.4 },
+    { x: 950, baseY: 745, vx: -42, color: '#72efdd', spot: '#ffffff', size: 16, jumpT: 0, jumpH: 0, phase: 6.1 }
+  ];
+
+  const ducks = [
+    { x: 335, y: 652, vx: 26, size: 0.95, bow: 0, targetBow: 0, phase: 0.4 },
+    { x: 300, y: 657, vx: 26, size: 0.62, bow: 0, targetBow: 0, phase: 1.4 }
+  ];
+
+  // 修正点(3)：橋の両岸に最初から賑やかに見えている見物動物の群れ（左右4匹ずつ計8匹＋昼やすれ違い蓄積でさらに最大10匹！）
+  const bankCrowdSlots = [
+    // 左岸の群れ（後列＆前列）
+    { x: 46,  y: 534, dir: 1,  scale: 0.74, animalIdx: 2, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 0.3 },
+    { x: 102, y: 526, dir: 1,  scale: 0.72, animalIdx: 4, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 1.1 },
+    { x: 156, y: 548, dir: 1,  scale: 0.80, animalIdx: 6, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 1.9 },
+    { x: 76,  y: 572, dir: 1,  scale: 0.84, animalIdx: 8, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 2.6 },
+    { x: 186, y: 576, dir: 1,  scale: 0.78, animalIdx: 0, bow: 0, targetBow: 0, hop: 0, baseAlways: false, phase: 3.2 },
+    // 右岸の群れ（後列＆前列）
+    { x: 1154, y: 534, dir: -1, scale: 0.74, animalIdx: 3, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 0.7 },
+    { x: 1098, y: 526, dir: -1, scale: 0.72, animalIdx: 5, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 1.5 },
+    { x: 1044, y: 548, dir: -1, scale: 0.80, animalIdx: 7, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 2.3 },
+    { x: 1124, y: 572, dir: -1, scale: 0.84, animalIdx: 9, bow: 0, targetBow: 0, hop: 0, baseAlways: true,  phase: 3.0 },
+    { x: 1014, y: 576, dir: -1, scale: 0.78, animalIdx: 1, bow: 0, targetBow: 0, hop: 0, baseAlways: false, phase: 3.8 }
+  ];
+
+  const ambientParticles = [];
+  for (let i = 0; i < 26; i++) {
+    ambientParticles.push({
+      x: Math.random() * W,
+      y: Math.random() * 600,
+      vx: -16 - Math.random() * 20,
+      vy: 13 + Math.random() * 18,
+      size: 4 + Math.random() * 5,
+      rot: Math.random() * Math.PI * 2,
+      phase: Math.random() * Math.PI * 2
+    });
+  }
+  const fxParticles = [];
+  const ripples = [];
+
+  function spawnFx(x, y, count, type = 'star') {
+    const colors = ['#ffd166', '#ff8fab', '#72efdd', '#ffbe0b', '#ffffff', '#bde0fe'];
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = 65 + Math.random() * 165;
+      fxParticles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 55,
+        size: 6 + Math.random() * 8,
+        color: colors[i % colors.length],
+        life: 1.0,
+        decay: 0.95 + Math.random() * 0.55,
+        type
+      });
+    }
+  }
+
+  function spawnPoliteWave(x, y, strength) {
+    ripples.push({
+      x, y,
+      r: 16,
+      maxR: 165 + strength * 55,
+      alpha: 0.78,
+      color: strength >= 5 ? '#ffd166' : '#ff9ebb'
+    });
+  }
+
+  // 下の細いコレクション帯への絵スタンプ追加処理
+  function getStampSlotX(index, totalCount) {
+    const barLeft = 225;
+    const barRight = 955;
+    const availW = barRight - barLeft;
+    const maxVisible = 14;
+    const count = Math.min(Math.max(totalCount, 1), maxVisible);
+    const step = count <= 1 ? 0 : Math.min(54, availW / (count - 0.2));
+    return barLeft + 34 + index * step;
+  }
+
+  function enqueueCollectedStamp(animalIdx, poseType, sourceX, sourceY) {
+    unlockedAnimalFlags[animalIdx] = true;
+    const targetIndex = Math.min(collectedStamps.length + flyingStamps.length, 13);
+    const tx = getStampSlotX(targetIndex, targetIndex + 1);
+    const ty = 815;
+    flyingStamps.push({
+      animalIdx,
+      poseType,
+      sx: sourceX,
+      sy: sourceY,
+      tx,
+      ty,
+      t: 0
+    });
+  }
+
+  // 起動直後から下の細い棚が空っぽに見えず「折り畳まれた小さな見本絵」が1つちょこんと飾られている状態にする
+  collectedStamps.push({
+    animalIdx: 0,
+    poseType: 'furball',
+    pop: 0,
+    rotOffset: 0.15
+  });
+  unlockedAnimalFlags[0] = true;
+
+  // =========================================================================
+  // お辞儀エスカレート進行ステート（6段階以上の折り畳み：全6ステップでテンポ良く毛玉突入！）
+  // =========================================================================
+  // 短い遊び（20〜30秒）でもすれ違い＆新ペア＆朝→昼→夕方→夜がしっかり体験できるよう、
+  // 6段階すべて（浅いお辞儀→直角→二つ折り密着→橋板めり込み→橋の下くぐり逆さま丸まり→多重スパイラル＆毛玉転がり）を凝縮！
+  const MAX_STEPS = 6;
+
+  let pairCounter = 0;
+  let gameState = 'ENTERING'; // ENTERING, PLAYER_TURN, RIVAL_TURN, ROLLING_PASS, UNROLL_EXIT
+  let stateTimer = 0;
+  let idleAutoTimer = 0;
+  let currentStep = 0;
+
+  const leftActor = {
+    animalIdx: 0,
+    x: 205,
+    dir: 1,
+    fold: 0,
+    targetFold: 0,
+    rollAngle: 0,
+    jumpY: 0,
+    wobble: 0,
+    emoteTimer: 0,
+    backPos: { x: 480, y: 460 } // 光る輪ガイドの吸着先（描画時に背骨中央でリアルタイム更新）
+  };
+
+  const rightActor = {
+    animalIdx: 1,
+    x: 995,
+    dir: -1,
+    fold: 0,
+    targetFold: 0,
+    rollAngle: 0,
+    jumpY: 0,
+    wobble: 0,
+    emoteTimer: 0,
+    backPos: { x: 720, y: 460 }
+  };
+
+  function assignCrowdAnimals(mainLeft, mainRight) {
+    const others = [];
+    for (let i = 0; i < ANIMALS.length; i++) {
+      if (i !== mainLeft && i !== mainRight) others.push(i);
+    }
+    bankCrowdSlots.forEach((slot, idx) => {
+      slot.animalIdx = others[idx % others.length];
+      slot.targetBow = 0;
+    });
+  }
+
+  function setupNextPair() {
+    let pair;
+    if (pairCounter < PAIR_QUEUE.length) {
+      pair = PAIR_QUEUE[pairCounter];
+    } else {
+      const a = Math.floor(Math.random() * ANIMALS.length);
+      let b = Math.floor(Math.random() * (ANIMALS.length - 1));
+      if (b >= a) b++;
+      pair = [a, b];
+    }
+    pairCounter++;
+
+    leftActor.animalIdx = pair[0];
+    leftActor.x = 235;
+    leftActor.dir = 1;
+    leftActor.fold = 0;
+    leftActor.targetFold = 0;
+    leftActor.rollAngle = 0;
+    leftActor.jumpY = 0;
+    leftActor.wobble = 0;
+
+    rightActor.animalIdx = pair[1];
+    rightActor.x = 965;
+    rightActor.dir = -1;
+    rightActor.fold = 0;
+    rightActor.targetFold = 0;
+    rightActor.rollAngle = 0;
+    rightActor.jumpY = 0;
+    rightActor.wobble = 0;
+
+    assignCrowdAnimals(pair[0], pair[1]);
+
+    currentStep = 0;
+    gameState = 'ENTERING';
+    stateTimer = 0;
+    idleAutoTimer = 0;
+
+    birds.forEach(b => { b.targetBow = 0; });
+    ducks.forEach(d => { d.targetBow = 0; });
+  }
+
+  setupNextPair();
+
+  // 連鎖リアクション：深くお辞儀するほど両岸の見物動物群れ・鳥・川の魚が一斉に連動！
+  function triggerChainReaction(step, sourceX, sourceY) {
+    spawnPoliteWave(sourceX, sourceY, step);
+    spawnFx(sourceX, sourceY - 18, 5 + step * 2, step >= 4 ? 'heart' : 'star');
+
+    pinwheels.forEach(pw => { pw.speed = 5 + step * 3.0; });
+    lanterns.forEach(l => {
+      l.swing = (0.14 + step * 0.055) * (Math.random() > 0.5 ? 1 : -1);
+      if (step >= 4) l.tapGlow = 0.7;
+    });
+
+    // 観客の小鳥たちが一斉につられてお辞儀
+    birds.forEach((b, idx) => {
+      b.targetBow = Math.min(1.7, step * 0.28);
+      b.hop = 7 + step * 2.0;
+      if (idx % 3 === step % 3) {
+        setTimeout(() => playBirdSound(), idx * 30);
+      }
+    });
+
+    // アヒル親子もお辞儀
+    ducks.forEach(d => {
+      d.targetBow = Math.min(1.25, step * 0.21);
+    });
+
+    // 両岸の見物動物の群れも一斉につられてお辞儀＆ぴょんぴょん拍手ジャンプ！
+    bankCrowdSlots.forEach((c, idx) => {
+      c.targetBow = Math.min(3.4, step * 0.55);
+      c.hop = 6 + (idx % 3) * 3 + step * 1.5;
+    });
+
+    // 川の魚たちも連鎖してピチピチ跳ねる！
+    const jumpCount = Math.min(fishes.length, Math.max(2, step + 1));
+    for (let i = 0; i < jumpCount; i++) {
+      const f = fishes[(i + step * 2) % fishes.length];
+      if (f.jumpT <= 0) {
+        f.jumpT = 0.001;
+        f.jumpH = 44 + step * 15 + Math.random() * 20;
+      }
+    }
+    if (step >= 2) {
+      playSplashSound();
+    }
+  }
+
+  function advancePlayerBow() {
+    if (gameState !== 'PLAYER_TURN') return;
+    idleAutoTimer = 0;
+    currentStep++;
+    leftActor.targetFold = currentStep;
+    leftActor.wobble = 1.0;
+    leftActor.emoteTimer = 0.75;
+
+    const by = getBridgeY(leftActor.x);
+    playBowSound(currentStep, false);
+    triggerChainReaction(currentStep, leftActor.x + 28, by);
+
+    // お辞儀1回ごとにも時間帯が少しずつ進み、短い遊びでも朝→昼→夕方→夜がしっかり移り変わる！
+    worldTime = (worldTime + 0.09) % 4;
+
+    // 段階4（橋の下に頭が突き抜けて逆さま丸まりに入った瞬間）にも記念の小さな逆さま折り畳み絵が1枚溜まる！
+    if (currentStep === 4) {
+      enqueueCollectedStamp(leftActor.animalIdx, 'upside', leftActor.x, by - 25);
+    }
+
+    if (currentStep >= MAX_STEPS) {
+      gameState = 'ROLLING_PASS';
+      stateTimer = 0;
+      rightActor.targetFold = MAX_STEPS;
+      rightActor.wobble = 1.0;
+      playRollFanfare();
+      triggerChainReaction(MAX_STEPS + 1, BRIDGE_CENTER_X, getBridgeY(BRIDGE_CENTER_X));
+    } else {
+      gameState = 'RIVAL_TURN';
+      stateTimer = 0;
+    }
+  }
+
+  // =========================================================================
+  // タップ＆ドラッグ操作（文字なし・特大判定・リアルタイム背中しなり追従）
+  // =========================================================================
+  let pointerActive = false;
+  let pointerId = null;
+  let dragStartY = 0;
+  let dragStartX = 0;
+  let dragMaxDelta = 0;
+  let stepAdvancedDuringDrag = false;
+
+  function toLogicalCoords(clientX, clientY) {
+    return {
+      x: (clientX - viewOffsetX) / viewScale,
+      y: (clientY - viewOffsetY) / viewScale
+    };
+  }
+
+  function handleWorldTapOrClick(lx, ly) {
+    // コレクション絵本モーダルが開いているとき
+    if (albumOpen) {
+      const boxX = 140, boxY = 88, boxW = 920, boxH = 655;
+      const closeX = boxX + boxW - 42, closeY = boxY + 42;
+      if (Math.hypot(lx - closeX, ly - closeY) < 48 ||
+          lx < boxX || lx > boxX + boxW || ly < boxY || ly > boxY + boxH) {
+        albumOpen = false;
+        playPopSound(0.85);
+        return true;
+      }
+      for (let i = 0; i < ANIMALS.length; i++) {
+        const col = i % 5;
+        const row = Math.floor(i / 5);
+        const cx = boxX + 135 + col * 162;
+        const cy = boxY + 210 + row * 195;
+        if (Math.hypot(lx - cx, ly - cy) < 72) {
+          albumInspectIdx = i;
+          albumInspectBounce = 1.0;
+          playPopSound(ANIMALS[i].pitch);
+          spawnFx(cx, cy, 10, unlockedAnimalFlags[i] ? 'star' : 'heart');
+          return true;
+        }
+      }
+      return true;
+    }
+
+    // 右上：サウンドボタン
+    if (Math.hypot(lx - 1132, ly - 52) < 42) {
+      soundEnabled = !soundEnabled;
+      if (soundEnabled) {
+        ensureAudio();
+        playPopSound(1.2);
+      }
+      return true;
+    }
+
+    // 右上：時間帯切替（太陽／月）ボタン
+    if (Math.hypot(lx - 1038, ly - 52) < 42) {
+      worldTime = (Math.floor(worldTime) + 1.06) % 4;
+      playPopSound(1.08);
+      spawnFx(1038, 52, 8, 'star');
+      return true;
+    }
+
+    // 左上：溜まった星トレイ
+    if (lx >= 24 && lx <= 420 && ly >= 18 && ly <= 88) {
+      starBounce = 1.0;
+      playRollFanfare();
+      spawnFx(120, 52, 10, 'star');
+      return true;
+    }
+
+    // 修正点(1)：画面下部の細いコレクション帯（Y: 786〜842, 高さ56px）のタップ反応
+    if (ly >= 780 && ly <= 848 && lx >= 180 && lx <= 1035) {
+      if (lx >= 962 && lx <= 1035) {
+        albumOpen = true;
+        playPopSound(1.15);
+        return true;
+      }
+      const visibleStamps = collectedStamps.slice(-14);
+      for (let i = 0; i < visibleStamps.length; i++) {
+        const sx = getStampSlotX(i, visibleStamps.length);
+        if (Math.hypot(lx - sx, ly - 815) < 30) {
+          visibleStamps[i].pop = 1.0;
+          playPopSound(ANIMALS[visibleStamps[i].animalIdx].pitch);
+          spawnFx(sx, 795, 8, 'heart');
+          return true;
+        }
+      }
+      albumOpen = true;
+      playPopSound(1.05);
+      return true;
+    }
+
+    // 両岸の見物動物の群れをタップすると嬉しそうにペコッとお辞儀して跳ねる！
+    for (let i = 0; i < bankCrowdSlots.length; i++) {
+      const c = bankCrowdSlots[i];
+      if (!c.baseAlways && starCount < 1 && Math.floor(worldTime) !== 1) continue;
+      if (Math.hypot(lx - c.x, ly - (c.y - 24)) < 42) {
+        c.hop = 18;
+        c.targetBow = c.targetBow > 0.8 ? 0.1 : 1.6;
+        playPopSound(ANIMALS[c.animalIdx].pitch);
+        spawnFx(c.x, c.y - 30, 6, 'heart');
+        return true;
+      }
+    }
+
+    // 観客の小鳥タップ
+    for (let i = 0; i < birds.length; i++) {
+      const b = birds[i];
+      if (Math.hypot(lx - b.x, ly - b.y) < 38) {
+        b.hop = 18;
+        b.targetBow = b.targetBow > 0.5 ? 0 : 1.15;
+        playBirdSound();
+        spawnFx(b.x, b.y, 6, 'star');
+        return true;
+      }
+    }
+
+    // 提灯タップ
+    for (let i = 0; i < lanterns.length; i++) {
+      const l = lanterns[i];
+      const lyPos = getBridgeY(l.x) - 60;
+      if (Math.hypot(lx - l.x, ly - lyPos) < 34) {
+        l.swing = 0.45;
+        l.tapGlow = 1.0;
+        playPopSound(1.4);
+        spawnFx(l.x, lyPos, 6, 'star');
+        return true;
+      }
+    }
+
+    // 風車タップ
+    for (let i = 0; i < pinwheels.length; i++) {
+      const pw = pinwheels[i];
+      if (Math.hypot(lx - pw.x, ly - pw.y) < 40) {
+        pw.speed = 16;
+        playPopSound(1.3);
+        return true;
+      }
+    }
+
+    // 川・魚タップ（Y: 625〜778）
+    if (ly >= 625 && ly < 778) {
+      let nearest = fishes[0];
+      let bestD = 9999;
+      fishes.forEach(f => {
+        const d = Math.hypot(lx - f.x, ly - f.baseY);
+        if (d < bestD) { bestD = d; nearest = f; }
+      });
+      if (nearest) {
+        nearest.jumpT = 0.001;
+        nearest.jumpH = 78;
+      }
+      playSplashSound();
+      spawnPoliteWave(lx, ly, 2);
+      return true;
+    }
+
+    return false;
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    ensureAudio();
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+
+    if (handleWorldTapOrClick(pt.x, pt.y)) {
+      return;
+    }
+
+    if (pointerActive) return;
+    pointerActive = true;
+    pointerId = e.pointerId;
+    dragStartX = pt.x;
+    dragStartY = pt.y;
+    dragMaxDelta = 0;
+    stepAdvancedDuringDrag = false;
+    idleAutoTimer = 0;
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointerActive || e.pointerId !== pointerId) return;
+    e.preventDefault();
+    const pt = toLogicalCoords(e.clientX, e.clientY);
+    const dy = pt.y - dragStartY;
+    if (dy > dragMaxDelta) dragMaxDelta = dy;
+
+    if (gameState === 'PLAYER_TURN') {
+      const pullRatio = clamp(dy / 46, 0, 1);
+      leftActor.targetFold = currentStep + pullRatio * 0.92;
+      if (dy >= 46) {
+        advancePlayerBow();
+        stepAdvancedDuringDrag = true;
+        dragStartY = pt.y;
+        dragMaxDelta = 0;
+      }
+    }
+  }, { passive: false });
+
+  function endPointer(e) {
+    if (!pointerActive || (e && e.pointerId !== undefined && e.pointerId !== pointerId)) return;
+    pointerActive = false;
+    pointerId = null;
+
+    if (gameState === 'PLAYER_TURN' && !stepAdvancedDuringDrag) {
+      if (dragMaxDelta >= 12 || (dragStartY >= 200 && dragStartY <= 625)) {
+        advancePlayerBow();
+      } else {
+        leftActor.targetFold = currentStep;
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', endPointer, { passive: false });
+  canvas.addEventListener('pointercancel', endPointer, { passive: false });
+
+  // =========================================================================
+  // 動物の「多関節背骨お辞儀＆めり込み＆逆さま丸まり＆毛玉」描画エンジン
+  // =========================================================================
+  function getFoldTotalBend(fold) {
+    // fold: 0.0 -> 6.0（6段階で異常角度・地面めり込み・橋の下逆さま丸まり・スパイラル毛玉まで完全表現）
+    const stops = [
+      0.0,               // 0: 直立
+      0.34 * Math.PI,    // 1: 礼儀正しいお辞儀
+      0.66 * Math.PI,    // 2: 深い直角超えお辞儀
+      1.08 * Math.PI,    // 3: 二つ折り＆橋板めり込み開始！
+      1.66 * Math.PI,    // 4: 橋の下をくぐって逆さまに丸まる！
+      2.36 * Math.PI,    // 5: 異常角度の多重ロール折り畳み！
+      2.92 * Math.PI     // 6: まんまる折り畳み毛玉へ収束！
+    ];
+    const idx = clamp(Math.floor(fold), 0, stops.length - 2);
+    const frac = clamp(fold - idx, 0, 1);
+    return lerp(stops[idx], stops[idx + 1], frac);
+  }
+
+  function drawAnimalFaceDetails(c, animal, headR, fold, timeSec) {
+    const id = animal.id;
+    if (id === 'bear' || id === 'shiba' || id === 'otter' || id === 'tanuki' || id === 'fox') {
+      c.fillStyle = animal.bellyColor;
+      c.beginPath();
+      c.ellipse(headR * 0.25, headR * 0.22, headR * 0.45, headR * 0.34, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+    if (id === 'panda' || id === 'tanuki') {
+      c.fillStyle = animal.earColor;
+      c.beginPath();
+      c.ellipse(headR * 0.22, -headR * 0.05, headR * 0.24, headR * 0.20, 0.2, 0, Math.PI * 2);
+      c.fill();
+    }
+    if (id === 'penguin') {
+      c.fillStyle = animal.bellyColor;
+      c.beginPath();
+      c.ellipse(headR * 0.18, headR * 0.08, headR * 0.56, headR * 0.52, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#ffb703';
+      c.beginPath();
+      c.moveTo(headR * 0.68, -headR * 0.05);
+      c.lineTo(headR * 1.08, headR * 0.10);
+      c.lineTo(headR * 0.68, headR * 0.24);
+      c.closePath();
+      c.fill();
+    }
+
+    c.fillStyle = animal.cheekColor;
+    c.globalAlpha = 0.65 + Math.min(0.35, fold * 0.06);
+    c.beginPath();
+    c.arc(headR * 0.15, headR * 0.25, headR * 0.21, 0, Math.PI * 2);
+    c.fill();
+    c.globalAlpha = 1;
+
+    c.strokeStyle = '#2b2d42';
+    c.lineWidth = 3.2;
+    c.lineCap = 'round';
+    if (fold >= 0.55) {
+      c.beginPath();
+      c.arc(headR * 0.28, -headR * 0.06, headR * 0.16, Math.PI * 1.1, Math.PI * 1.9);
+      c.stroke();
+    } else {
+      c.fillStyle = '#2b2d42';
+      c.beginPath();
+      c.arc(headR * 0.30, -headR * 0.08, headR * 0.13, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#ffffff';
+      c.beginPath();
+      c.arc(headR * 0.34, -headR * 0.13, headR * 0.05, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    if (id !== 'penguin') {
+      c.fillStyle = id === 'rabbit' ? '#ff758f' : '#3d2b24';
+      c.beginPath();
+      c.ellipse(headR * 0.64, headR * 0.12, headR * 0.13, headR * 0.10, 0, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    if (id === 'capybara') {
+      c.fillStyle = '#ff9f1c';
+      c.beginPath();
+      c.arc(-headR * 0.05, -headR * 0.98, 9, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#52b788';
+      c.beginPath();
+      c.ellipse(3, -headR * 0.98 - 9, 6, 3, -0.4, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    if (fold >= 2.2) {
+      const dropShift = (Math.sin(timeSec * 10) + 1) * 3;
+      c.fillStyle = '#90e0ef';
+      c.beginPath();
+      c.arc(-headR * 0.2, -headR * 0.55 + dropShift, 5, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  function drawAnimalEars(c, animal, headR, fold) {
+    const id = animal.id;
+    const earFlop = Math.sin(fold * 0.7) * 0.18;
+    if (id === 'rabbit') {
+      c.save();
+      c.translate(-headR * 0.2, -headR * 0.65);
+      c.rotate(-0.35 - earFlop);
+      c.fillStyle = animal.earColor;
+      c.beginPath();
+      c.ellipse(0, -22, 10, 26, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = animal.innerEar;
+      c.beginPath();
+      c.ellipse(1, -21, 5.5, 18, 0, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    } else if (id === 'fox' || id === 'shiba') {
+      c.save();
+      c.translate(-headR * 0.15, -headR * 0.68);
+      c.rotate(-0.15);
+      c.fillStyle = animal.earColor;
+      c.beginPath();
+      c.moveTo(-12, 6);
+      c.lineTo(0, -22);
+      c.lineTo(13, 6);
+      c.closePath();
+      c.fill();
+      c.fillStyle = animal.innerEar;
+      c.beginPath();
+      c.moveTo(-6, 4);
+      c.lineTo(0, -13);
+      c.lineTo(7, 4);
+      c.closePath();
+      c.fill();
+      c.restore();
+    } else if (id !== 'penguin') {
+      const er = id === 'otter' || id === 'capybara' ? 9 : 13;
+      c.fillStyle = animal.earColor;
+      c.beginPath();
+      c.arc(-headR * 0.28, -headR * 0.78, er, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = animal.innerEar;
+      c.beginPath();
+      c.arc(-headR * 0.26, -headR * 0.76, er * 0.55, 0, Math.PI * 2);
+      c.fill();
+    }
+  }
+
+  // 折り畳まれた毛玉＆逆さま折り畳みミニ絵（下の細いコレクション帯や本編の転がりで共通使用）
+  function drawFurball(c, animalIdx, x, y, radius, rollAngle, dir = 1, poseType = 'furball') {
+    const animal = ANIMALS[animalIdx];
+    c.save();
+    c.translate(x, y);
+    c.scale(dir, 1);
+
+    if (poseType === 'upside') {
+      // U字に逆さま折り畳まれた可愛いミニ絵（コレクションにバリエーションが出る！）
+      c.rotate(rollAngle * 0.3);
+      c.strokeStyle = animal.bodyColor;
+      c.lineWidth = radius * 0.78;
+      c.lineCap = 'round';
+      c.beginPath();
+      c.arc(0, -radius * 0.1, radius * 0.55, Math.PI * 0.15, Math.PI * 1.45, true);
+      c.stroke();
+
+      c.strokeStyle = animal.bellyColor;
+      c.lineWidth = radius * 0.38;
+      c.beginPath();
+      c.arc(0, -radius * 0.1, radius * 0.48, Math.PI * 0.2, Math.PI * 1.35, true);
+      c.stroke();
+
+      // 逆さまになった頭
+      c.save();
+      c.translate(radius * 0.15, radius * 0.42);
+      c.rotate(Math.PI * 0.92);
+      drawAnimalEars(c, animal, radius * 0.55, 3.0);
+      c.fillStyle = animal.bodyColor;
+      c.beginPath();
+      c.arc(0, 0, radius * 0.56, 0, Math.PI * 2);
+      c.fill();
+      drawAnimalFaceDetails(c, animal, radius * 0.56, 4.0, 0);
+      c.restore();
+
+      c.restore();
+      return;
+    }
+
+    c.rotate(rollAngle);
+
+    // ふわふわ毛玉本体
+    c.fillStyle = animal.bodyColor;
+    c.beginPath();
+    const bumps = animal.id === 'hedgehog' ? 16 : 12;
+    for (let i = 0; i < bumps; i++) {
+      const a1 = (i / bumps) * Math.PI * 2;
+      const a2 = ((i + 1) / bumps) * Math.PI * 2;
+      const mid = (a1 + a2) * 0.5;
+      const outer = animal.id === 'hedgehog' ? radius * 1.12 : radius * 1.05;
+      if (i === 0) c.moveTo(Math.cos(a1) * radius * 0.96, Math.sin(a1) * radius * 0.96);
+      c.quadraticCurveTo(
+        Math.cos(mid) * outer,
+        Math.sin(mid) * outer,
+        Math.cos(a2) * radius * 0.96,
+        Math.sin(a2) * radius * 0.96
+      );
+    }
+    c.closePath();
+    c.fill();
+
+    // お腹の丸模様
+    c.fillStyle = animal.bellyColor;
+    c.beginPath();
+    c.arc(radius * 0.18, radius * 0.12, radius * 0.52, 0, Math.PI * 2);
+    c.fill();
+
+    // 折り畳まれた渦巻きライン
+    c.strokeStyle = 'rgba(45, 35, 30, 0.28)';
+    c.lineWidth = Math.max(2, radius * 0.08);
+    c.lineCap = 'round';
+    c.beginPath();
+    for (let t = 0; t < 11; t += 0.28) {
+      const sr = (t / 11) * radius * 0.78;
+      const sx = Math.cos(t) * sr;
+      const sy = Math.sin(t) * sr;
+      if (t === 0) c.moveTo(sx, sy);
+      else c.lineTo(sx, sy);
+    }
+    c.stroke();
+
+    drawAnimalEars(c, animal, radius * 0.85, 3.0);
+
+    // ちょこんと出た足
+    c.fillStyle = animal.earColor;
+    c.beginPath();
+    c.ellipse(-radius * 0.55, radius * 0.72, radius * 0.22, radius * 0.14, 0.4, 0, Math.PI * 2);
+    c.ellipse(radius * 0.48, radius * 0.76, radius * 0.22, radius * 0.14, -0.4, 0, Math.PI * 2);
+    c.fill();
+
+    // 毛玉の中に埋もれたにっこり顔
+    c.save();
+    c.translate(radius * 0.12, -radius * 0.08);
+    drawAnimalFaceDetails(c, animal, radius * 0.58, 4.0, 0);
+    c.restore();
+
+    c.restore();
+  }
+
+  function drawFoldingActor(c, actor, timeSec, customGroundY = null, scaleMul = ACTOR_SCALE) {
+    const animal = ANIMALS[actor.animalIdx];
+    const groundY = customGroundY !== null ? customGroundY : getBridgeY(actor.x);
+    const baseY = groundY - (actor.jumpY || 0);
+    const fold = actor.fold;
+
+    c.save();
+    c.translate(actor.x, baseY);
+    c.scale(scaleMul, scaleMul);
+
+    if (fold >= 5.65) {
+      const r = 42;
+      if (actor.backPos) {
+        actor.backPos.x = actor.x;
+        actor.backPos.y = baseY - r * scaleMul;
+      }
+      drawFurball(c, actor.animalIdx, 0, -r + 4, r, actor.rollAngle, actor.dir, 'furball');
+      c.restore();
+      return;
+    }
+
+    const totalBend = getFoldTotalBend(fold);
+    const wobbleShake = (actor.wobble || 0) * Math.sin(timeSec * 36) * 0.06;
+    const idleBreath = Math.sin(timeSec * 3.5 + actor.x) * 0.03;
+
+    const spineLen = 58 + clamp(fold - 1.6, 0, 3.6) * 21;
+    const SEGS = 14;
+    const segLen = spineLen / SEGS;
+
+    const hipX = -actor.dir * (6 + Math.min(10, fold * 2));
+    const hipY = -lerp(24, 11, clamp(fold / 3.5, 0, 1));
+
+    const pts = [{ x: hipX, y: hipY, angle: -Math.PI * 0.5 }];
+    let px = hipX;
+    let py = hipY;
+    for (let i = 1; i <= SEGS; i++) {
+      const t = i / SEGS;
+      const curveT = Math.pow(t, 0.88);
+      const ang = -Math.PI * 0.5 + actor.dir * (totalBend * curveT + wobbleShake + idleBreath);
+      px += Math.cos(ang) * segLen;
+      py += Math.sin(ang) * segLen;
+      pts.push({ x: px, y: py, angle: ang });
+    }
+
+    // 修正点(2)用：背中の実際のワールド座標を記録（光る輪と下矢印を背中にぴったり出すため）
+    if (actor.backPos) {
+      const midSeg = pts[Math.floor(SEGS * 0.55)];
+      const backNormal = midSeg.angle - actor.dir * Math.PI * 0.5;
+      const bxLocal = midSeg.x + Math.cos(backNormal) * 14;
+      const byLocal = midSeg.y + Math.sin(backNormal) * 14;
+      actor.backPos.x = actor.x + bxLocal * scaleMul;
+      actor.backPos.y = baseY + byLocal * scaleMul;
+    }
+
+    // 地面（橋板）めり込みリング表現
+    if (fold >= 2.6 && customGroundY === null) {
+      for (let i = 2; i < pts.length; i++) {
+        if (pts[i].y >= -2 && pts[i].y <= 30) {
+          c.save();
+          c.fillStyle = '#4a2c18';
+          c.beginPath();
+          c.ellipse(pts[i].x, 4, 22, 7, 0, 0, Math.PI * 2);
+          c.fill();
+          c.strokeStyle = '#e6b88a';
+          c.lineWidth = 2.5;
+          c.stroke();
+          c.restore();
+          break;
+        }
+      }
+    }
+
+    // 踏ん張る足
+    c.fillStyle = animal.earColor;
+    const footJitter = fold >= 3.5 ? Math.sin(timeSec * 28) * 1.5 : 0;
+    c.beginPath();
+    c.ellipse(-actor.dir * 8 + footJitter, -4, 13, 7, 0, 0, Math.PI * 2);
+    c.ellipse(actor.dir * 6 + footJitter, -4, 13, 7, 0, 0, Math.PI * 2);
+    c.fill();
+
+    // しっぽ
+    c.save();
+    c.translate(hipX - actor.dir * 16, hipY - 2);
+    const tailWag = Math.sin(timeSec * (5 + fold * 2)) * 0.25;
+    c.rotate(tailWag * actor.dir);
+    if (animal.id === 'fox' || animal.id === 'tanuki' || animal.id === 'otter') {
+      c.fillStyle = animal.bodyColor;
+      c.beginPath();
+      c.ellipse(-actor.dir * 12, -4, 16, 9, -actor.dir * 0.4, 0, Math.PI * 2);
+      c.fill();
+      if (animal.id === 'fox') {
+        c.fillStyle = '#fff3e2';
+        c.beginPath();
+        c.arc(-actor.dir * 23, -8, 6, 0, Math.PI * 2);
+        c.fill();
+      }
+    } else if (animal.id === 'shiba') {
+      c.strokeStyle = animal.bodyColor;
+      c.lineWidth = 9;
+      c.lineCap = 'round';
+      c.beginPath();
+      c.arc(-actor.dir * 8, -10, 9, 0, Math.PI * 1.4);
+      c.stroke();
+    } else {
+      c.fillStyle = animal.id === 'rabbit' ? '#ffffff' : animal.earColor;
+      c.beginPath();
+      c.arc(-actor.dir * 5, 0, 8, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+
+    // 多関節の胴体と背中
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p = pts[i];
+      const t = i / SEGS;
+      const segRadius = lerp(22, 17, t);
+
+      if (animal.id === 'hedgehog' && i >= 1 && i <= SEGS - 2) {
+        const backAng = p.angle - actor.dir * Math.PI * 0.5;
+        c.fillStyle = '#7f5539';
+        c.beginPath();
+        c.arc(p.x + Math.cos(backAng) * 10, p.y + Math.sin(backAng) * 10, 14, 0, Math.PI * 2);
+        c.fill();
+      }
+
+      c.fillStyle = (animal.id === 'panda' && i >= SEGS - 5 && i <= SEGS - 2) ? '#2b2d42' : animal.bodyColor;
+      c.beginPath();
+      c.arc(p.x, p.y, segRadius, 0, Math.PI * 2);
+      c.fill();
+
+      const bellyAng = p.angle + actor.dir * Math.PI * 0.5;
+      c.fillStyle = animal.bellyColor;
+      c.beginPath();
+      c.arc(p.x + Math.cos(bellyAng) * 6, p.y + Math.sin(bellyAng) * 6, segRadius * 0.62, 0, Math.PI * 2);
+      c.fill();
+    }
+
+    // 「お先にどうぞ」の前足
+    const shoulder = pts[Math.floor(SEGS * 0.72)];
+    c.save();
+    c.translate(shoulder.x, shoulder.y);
+    const armAng = shoulder.angle + actor.dir * (fold < 0.5 ? 1.1 + Math.sin(timeSec * 5) * 0.18 : 0.85);
+    c.rotate(armAng);
+    c.fillStyle = animal.id === 'panda' ? '#2b2d42' : animal.bodyColor;
+    roundRectPath(c, 0, -6, 22, 12, 6);
+    c.fill();
+    c.restore();
+
+    // 頭と顔
+    const headPt = pts[pts.length - 1];
+    const headR = 25;
+    c.save();
+    c.translate(headPt.x, headPt.y);
+    const localRot = (headPt.angle + Math.PI * 0.5) * actor.dir;
+    c.scale(actor.dir, 1);
+    c.rotate(localRot);
+
+    drawAnimalEars(c, animal, headR, fold);
+
+    c.fillStyle = animal.bodyColor;
+    c.beginPath();
+    c.arc(0, 0, headR, 0, Math.PI * 2);
+    c.fill();
+
+    drawAnimalFaceDetails(c, animal, headR, fold, timeSec);
+    c.restore();
+
+    if ((actor.emoteTimer || 0) > 0) {
+      const ex = headPt.x + actor.dir * 22;
+      const ey = headPt.y - 32;
+      c.save();
+      c.translate(ex, ey);
+      const s = Math.min(1, actor.emoteTimer * 3);
+      c.scale(s, s);
+      drawMiniHeart(c, 0, 0, 11, '#ff758f');
+      c.restore();
+    }
+
+    c.restore();
+  }
+
+  function drawMiniHeart(c, x, y, size, color) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = color;
+    c.beginPath();
+    c.moveTo(0, size * 0.4);
+    c.bezierCurveTo(-size, -size * 0.3, -size * 0.5, -size, 0, -size * 0.35);
+    c.bezierCurveTo(size * 0.5, -size, size, -size * 0.3, 0, size * 0.4);
+    c.fill();
+    c.restore();
+  }
+
+  function drawStarShape(c, x, y, outerR, innerR, color) {
+    c.save();
+    c.translate(x, y);
+    c.fillStyle = color;
+    c.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = (i * Math.PI) / 5 - Math.PI * 0.5;
+      if (i === 0) c.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+      else c.lineTo(Math.cos(a) * r, Math.sin(a) * r);
+    }
+    c.closePath();
+    c.fill();
+    c.restore();
+  }
+
+  // =========================================================================
+  // 背景・4つの時間帯・狭めた川・両岸の見物動物群れ・一本橋の描画
+  // =========================================================================
+  const SKY_THEMES = [
+    // 0: 朝の橋
+    { top: '#8ecae6', bottom: '#fde2e4', hill1: '#95d5b2', hill2: '#74c69d', water1: '#72efdd', water2: '#48bfe3' },
+    // 1: 昼の混雑
+    { top: '#3a86ff', bottom: '#caf0f8', hill1: '#70e000', hill2: '#38b000', water1: '#4cc9f0', water2: '#4361ee' },
+    // 2: 夕方の長い影
+    { top: '#6a4c93', bottom: '#ff924c', hill1: '#8d5b4c', hill2: '#5c374c', water1: '#f48c06', water2: '#9d4edd' },
+    // 3: 夜の提灯ライト
+    { top: '#0b132b', bottom: '#1c2541', hill1: '#1d3557', hill2: '#14213d', water1: '#1d3557', water2: '#0b132b' }
+  ];
+
+  function getBlendedTheme(wt) {
+    const idx = Math.floor(wt) % 4;
+    const next = (idx + 1) % 4;
+    const frac = wt - Math.floor(wt);
+    const smooth = frac < 0.68 ? 0 : (frac - 0.68) / 0.32;
+    const A = SKY_THEMES[idx];
+    const B = SKY_THEMES[next];
+    return {
+      phase: idx,
+      smooth,
+      top: lerpColor(A.top, B.top, smooth),
+      bottom: lerpColor(A.bottom, B.bottom, smooth),
+      hill1: lerpColor(A.hill1, B.hill1, smooth),
+      hill2: lerpColor(A.hill2, B.hill2, smooth),
+      water1: lerpColor(A.water1, B.water1, smooth),
+      water2: lerpColor(A.water2, B.water2, smooth),
+      nightFactor: idx === 3 ? (1 - smooth) : (next === 3 ? smooth : 0),
+      duskFactor:  idx === 2 ? (1 - smooth) : (next === 2 ? smooth : 0),
+      noonFactor:  idx === 1 ? (1 - smooth) : (next === 1 ? smooth : 0),
+      morningFactor: idx === 0 ? (1 - smooth) : (next === 0 ? smooth : 0)
+    };
+  }
+
+  function drawSkyAndHills(c, theme, timeSec) {
+    const grad = c.createLinearGradient(0, -200, 0, 625);
+    grad.addColorStop(0, theme.top);
+    grad.addColorStop(1, theme.bottom);
+    c.fillStyle = grad;
+    c.fillRect(-400, -300, W + 800, 955);
+
+    if (theme.nightFactor > 0.05) {
+      c.save();
+      for (let i = 0; i < 38; i++) {
+        const sx = (i * 173) % 1300 - 50;
+        const sy = (i * 89) % 340 + 25;
+        const tw = 0.4 + 0.6 * Math.sin(timeSec * 3 + i);
+        c.globalAlpha = theme.nightFactor * tw;
+        c.fillStyle = '#fff9db';
+        c.beginPath();
+        c.arc(sx, sy, (i % 3) + 1.5, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    }
+
+    // 短い遊び（星3個〜）で虹／天の川アーチがかかる！
+    if (starCount >= 3) {
+      c.save();
+      c.globalAlpha = theme.nightFactor > 0.5 ? 0.20 : 0.32;
+      const rColors = ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#6a4c93'];
+      rColors.forEach((rc, i) => {
+        c.strokeStyle = rc;
+        c.lineWidth = 10;
+        c.beginPath();
+        c.arc(600, 580, 445 - i * 10, Math.PI * 1.08, Math.PI * 1.92);
+        c.stroke();
+      });
+      c.restore();
+    }
+
+    const sunX = lerp(230, 970, (worldTime % 3) / 3);
+    const sunY = theme.duskFactor > 0.4 ? 340 : 145;
+    if (theme.nightFactor < 0.85) {
+      c.save();
+      c.globalAlpha = 1 - theme.nightFactor;
+      c.fillStyle = theme.duskFactor > 0.3 ? '#ff5400' : '#ffd166';
+      c.beginPath();
+      c.arc(sunX, sunY, theme.duskFactor > 0.3 ? 52 : 40, 0, Math.PI * 2);
+      c.fill();
+      c.globalAlpha *= 0.25;
+      c.beginPath();
+      c.arc(sunX, sunY, 68, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+    if (theme.nightFactor > 0.15) {
+      c.save();
+      c.globalAlpha = theme.nightFactor;
+      c.fillStyle = '#ffe66d';
+      c.beginPath();
+      c.arc(880, 135, 36, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = theme.top;
+      c.beginPath();
+      c.arc(896, 125, 32, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    }
+
+    clouds.forEach(cl => {
+      c.save();
+      c.translate(cl.x, cl.y);
+      c.scale(cl.scale, cl.scale);
+      c.globalAlpha = theme.nightFactor > 0.5 ? 0.22 : 0.84;
+      c.fillStyle = theme.duskFactor > 0.4 ? '#ffb5a7' : '#ffffff';
+      c.beginPath();
+      c.arc(0, 0, 28, 0, Math.PI * 2);
+      c.arc(26, -8, 34, 0, Math.PI * 2);
+      c.arc(56, 0, 26, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    });
+
+    // 里山（川を少し下に下げたのに合わせてゆったり広がる）
+    c.fillStyle = theme.hill1;
+    c.beginPath();
+    c.moveTo(-300, 625);
+    c.quadraticCurveTo(220, 355, 650, 560);
+    c.quadraticCurveTo(980, 340, 1500, 625);
+    c.closePath();
+    c.fill();
+
+    c.fillStyle = theme.hill2;
+    c.beginPath();
+    c.moveTo(-300, 635);
+    c.quadraticCurveTo(110, 445, 490, 595);
+    c.quadraticCurveTo(880, 430, 1500, 635);
+    c.closePath();
+    c.fill();
+
+    if (theme.morningFactor > 0.1) {
+      c.save();
+      c.globalAlpha = theme.morningFactor * 0.24;
+      c.fillStyle = '#ffffff';
+      c.fillRect(-300, 500, W + 600, 115);
+      c.restore();
+    }
+  }
+
+  function drawRiverAndWaterDecor(c, theme, timeSec) {
+    // 修正点(3)：川の面積を少し引き締め（Y: 616〜850）橋の上と両岸の舞台を広く確保！
+    const rGrad = c.createLinearGradient(0, 616, 0, H + 200);
+    rGrad.addColorStop(0, theme.water1);
+    rGrad.addColorStop(1, theme.water2);
+    c.fillStyle = rGrad;
+    c.fillRect(-400, 616, W + 800, H - 360);
+
+    // 水面のさざなみ
+    c.save();
+    c.strokeStyle = 'rgba(255,255,255,0.28)';
+    c.lineWidth = 3;
+    c.lineCap = 'round';
+    for (let i = 0; i < 12; i++) {
+      const wx = ((i * 145 + timeSec * 32) % 1400) - 100;
+      const wy = 636 + (i % 4) * 32;
+      c.beginPath();
+      c.moveTo(wx, wy);
+      c.lineTo(wx + 52, wy);
+      c.stroke();
+    }
+    c.restore();
+
+    if (theme.nightFactor > 0.1) {
+      lanterns.forEach((l, idx) => {
+        c.save();
+        c.globalAlpha = theme.nightFactor * 0.45;
+        c.fillStyle = '#ffb703';
+        for (let k = 0; k < 3; k++) {
+          const wob = Math.sin(timeSec * 4 + idx + k) * 8;
+          c.beginPath();
+          c.ellipse(l.x + wob, 642 + k * 22, 16 - k * 3, 4, 0, 0, Math.PI * 2);
+          c.fill();
+        }
+        c.restore();
+      });
+    }
+
+    // 水車小屋と回る水車
+    c.save();
+    c.translate(1035, 565);
+    c.fillStyle = '#6f4518';
+    roundRectPath(c, -48, -30, 44, 52, 6);
+    c.fill();
+    c.fillStyle = '#583101';
+    c.beginPath();
+    c.moveTo(-56, -28);
+    c.lineTo(-26, -54);
+    c.lineTo(4, -28);
+    c.closePath();
+    c.fill();
+    c.save();
+    c.rotate(waterwheelAngle);
+    c.strokeStyle = '#8d5b3c';
+    c.lineWidth = 6;
+    c.beginPath();
+    c.arc(0, 0, 36, 0, Math.PI * 2);
+    c.stroke();
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI) / 4;
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.lineTo(Math.cos(a) * 40, Math.sin(a) * 40);
+      c.stroke();
+    }
+    c.restore();
+    c.restore();
+
+    riverRocks.forEach(rk => {
+      c.fillStyle = '#6c757d';
+      c.beginPath();
+      c.ellipse(rk.x, rk.y, rk.rx, rk.ry, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#74c69d';
+      c.beginPath();
+      c.ellipse(rk.x - 4, rk.y - 4, rk.rx * 0.65, rk.ry * 0.45, 0, 0, Math.PI * 2);
+      c.fill();
+    });
+
+    lilyPads.forEach(lp => {
+      const bob = Math.sin(timeSec * 2.2 + lp.phase) * 2.5;
+      c.save();
+      c.translate(lp.x, lp.y + bob);
+      c.fillStyle = '#40916c';
+      c.beginPath();
+      c.arc(0, 0, lp.r, 0.25, Math.PI * 1.95);
+      c.lineTo(0, 0);
+      c.closePath();
+      c.fill();
+      if (lp.hasFlower) {
+        c.fillStyle = lp.flowerColor;
+        for (let p = 0; p < 5; p++) {
+          c.save();
+          c.rotate((p * Math.PI * 2) / 5);
+          c.beginPath();
+          c.ellipse(0, -6, 4.5, 9, 0, 0, Math.PI * 2);
+          c.fill();
+          c.restore();
+        }
+        c.fillStyle = '#ffd166';
+        c.beginPath();
+        c.arc(0, 0, 3.8, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    });
+
+    ducks.forEach(d => {
+      const bob = Math.sin(timeSec * 3 + d.phase) * 2.5;
+      c.save();
+      c.translate(d.x, d.y + bob);
+      const dir = d.vx >= 0 ? 1 : -1;
+      c.scale(dir * d.size, d.size);
+      c.fillStyle = '#fff3b0';
+      c.beginPath();
+      c.ellipse(0, 0, 20, 12, 0, 0, Math.PI * 2);
+      c.fill();
+      c.save();
+      c.translate(12, -8);
+      c.rotate(d.bow);
+      c.fillStyle = '#fff3b0';
+      c.beginPath();
+      c.arc(0, -5, 11, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#fb8500';
+      c.beginPath();
+      c.ellipse(11, -4, 6, 3.5, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#2b2d42';
+      c.beginPath();
+      c.arc(4, -7, 2.2, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+      c.restore();
+    });
+
+    fishes.forEach(f => {
+      let fy = f.baseY + Math.sin(timeSec * 3 + f.phase) * 4;
+      let pitchRot = 0;
+      const dir = f.vx >= 0 ? 1 : -1;
+      if (f.jumpT > 0) {
+        const jumpArc = Math.sin(f.jumpT * Math.PI);
+        fy -= jumpArc * f.jumpH;
+        pitchRot = (0.5 - f.jumpT) * 1.6;
+      }
+      c.save();
+      c.translate(f.x, fy);
+      c.scale(dir, 1);
+      c.rotate(-pitchRot);
+      c.fillStyle = f.color;
+      c.beginPath();
+      c.moveTo(-f.size * 0.8, 0);
+      c.lineTo(-f.size * 1.5, -f.size * 0.55);
+      c.lineTo(-f.size * 1.5, f.size * 0.55);
+      c.closePath();
+      c.fill();
+      c.beginPath();
+      c.ellipse(0, 0, f.size, f.size * 0.55, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = f.spot;
+      c.beginPath();
+      c.arc(-f.size * 0.1, -f.size * 0.1, f.size * 0.28, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#1d3557';
+      c.beginPath();
+      c.arc(f.size * 0.55, -f.size * 0.12, 2.5, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    });
+  }
+
+  function drawBanksTreesAndCrowd(c, theme, timeSec) {
+    // 修正点(3)：両岸の土手を広くゆったり張り出し、そこに見物動物の群れが最初から賑やかに並ぶ！
+    c.fillStyle = theme.nightFactor > 0.5 ? '#2d6a4f' : '#52b788';
+    // 左岸の広い芝生土手
+    c.beginPath();
+    c.moveTo(-400, 505);
+    c.quadraticCurveTo(115, 495, 245, 568);
+    c.lineTo(275, 665);
+    c.lineTo(-400, 665);
+    c.closePath();
+    c.fill();
+
+    // 右岸の広い芝生土手
+    c.beginPath();
+    c.moveTo(1600, 505);
+    c.quadraticCurveTo(1085, 495, 955, 568);
+    c.lineTo(925, 665);
+    c.lineTo(1600, 665);
+    c.closePath();
+    c.fill();
+
+    // 土手の明るい草ハイライト
+    c.fillStyle = theme.nightFactor > 0.5 ? 'rgba(116,198,157,0.16)' : 'rgba(183,228,199,0.45)';
+    c.beginPath();
+    c.ellipse(95, 555, 130, 32, 0.1, 0, Math.PI * 2);
+    c.ellipse(1105, 555, 130, 32, -0.1, 0, Math.PI * 2);
+    c.fill();
+
+    // 左岸の桜の木
+    c.fillStyle = '#6f4518';
+    c.beginPath();
+    c.moveTo(36, 535);
+    c.quadraticCurveTo(52, 415, 86, 325);
+    c.lineTo(110, 335);
+    c.quadraticCurveTo(82, 425, 72, 535);
+    c.closePath();
+    c.fill();
+
+    const sakuraBlobs = [
+      { x: 64, y: 295, r: 54 },
+      { x: 120, y: 290, r: 48 },
+      { x: 156, y: 320, r: 40 },
+      { x: 34, y: 335, r: 44 }
+    ];
+    sakuraBlobs.forEach(b => {
+      c.fillStyle = theme.nightFactor > 0.5 ? '#b56576' : '#ffb3c6';
+      c.beginPath();
+      c.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      c.fill();
+    });
+
+    // 右岸のしだれ柳
+    c.fillStyle = '#6f4518';
+    c.beginPath();
+    c.moveTo(1160, 535);
+    c.quadraticCurveTo(1144, 415, 1110, 325);
+    c.lineTo(1088, 335);
+    c.quadraticCurveTo(1116, 425, 1126, 535);
+    c.closePath();
+    c.fill();
+
+    c.strokeStyle = theme.nightFactor > 0.5 ? '#40916c' : '#74c69d';
+    c.lineWidth = 5;
+    c.lineCap = 'round';
+    for (let i = 0; i < 7; i++) {
+      const bx = 1048 + i * 18;
+      const sway = Math.sin(timeSec * 2 + i * 0.7) * 10;
+      c.beginPath();
+      c.moveTo(bx, 305 + (i % 2) * 15);
+      c.quadraticCurveTo(bx + sway, 375, bx + sway * 1.4, 440);
+      c.stroke();
+    }
+
+    // すれ違い2回以上で両岸にお花畑が増える！
+    if (starCount >= 2) {
+      const flowerXs = [55, 145, 205, 995, 1055, 1145];
+      flowerXs.forEach((fx, i) => {
+        c.fillStyle = i % 2 === 0 ? '#ffbe0b' : '#ff758f';
+        for (let k = 0; k < 3; k++) {
+          c.beginPath();
+          c.arc(fx + (k - 1) * 9, 588 - (k % 2) * 5, 5.5, 0, Math.PI * 2);
+          c.fill();
+        }
+      });
+    }
+
+    // 修正点(3)：橋の両岸に最初から見える見物動物の群れ（左右計8匹が最初から登場！昼の混雑やすれ違い1回で10匹全員集合！）
+    const extraUnlocked = starCount >= 1 || theme.noonFactor > 0.3;
+    const sortedSlots = bankCrowdSlots.slice().sort((a, b) => a.y - b.y);
+    sortedSlots.forEach(slot => {
+      if (!slot.baseAlways && !extraUnlocked) return;
+      const idleBob = Math.abs(Math.sin(timeSec * 2.8 + slot.phase)) * 3;
+      const crowdActor = {
+        animalIdx: slot.animalIdx,
+        x: slot.x,
+        dir: slot.dir,
+        fold: slot.bow,
+        rollAngle: 0,
+        jumpY: slot.hop + idleBob,
+        wobble: 0,
+        emoteTimer: 0
+      };
+      drawFoldingActor(c, crowdActor, timeSec, slot.y, slot.scale);
+    });
+  }
+
+  function drawBridgeBackAndDeck(c, theme, timeSec) {
+    // 夕方（段階3：夕方の長い影）の長い影演出
+    if (theme.duskFactor > 0.1) {
+      c.save();
+      c.globalAlpha = theme.duskFactor * 0.32;
+      c.fillStyle = '#240046';
+      c.beginPath();
+      c.moveTo(BRIDGE_LEFT, 585);
+      c.quadraticCurveTo(640, 555, BRIDGE_RIGHT + 110, 645);
+      c.lineTo(BRIDGE_RIGHT + 70, 672);
+      c.quadraticCurveTo(620, 590, BRIDGE_LEFT + 40, 615);
+      c.closePath();
+      c.fill();
+      [leftActor, rightActor].forEach(act => {
+        const sy = getBridgeY(act.x) + 18;
+        c.beginPath();
+        c.ellipse(act.x + 62, sy + 24, 62, 14, 0.25, 0, Math.PI * 2);
+        c.fill();
+      });
+      c.restore();
+    }
+
+    // すれ違い1回でお祝いガーランド旗が橋の下に飾られる！
+    if (starCount >= 1) {
+      const flagColors = ['#ff595e', '#ffca3a', '#8ac926', '#1982c4', '#ff8fab'];
+      c.strokeStyle = '#6f4518';
+      c.lineWidth = 2;
+      c.beginPath();
+      for (let x = 275; x <= 925; x += 20) {
+        const fy = getBridgeY(x) + 34 + Math.sin(((x - 275) / 650) * Math.PI) * 16;
+        if (x === 275) c.moveTo(x, fy);
+        else c.lineTo(x, fy);
+      }
+      c.stroke();
+      for (let i = 0; i < 10; i++) {
+        const fx = 300 + i * 66;
+        const fy = getBridgeY(fx) + 34 + Math.sin(((fx - 275) / 650) * Math.PI) * 16;
+        const swing = Math.sin(timeSec * 3 + i) * 4;
+        c.fillStyle = flagColors[i % flagColors.length];
+        c.beginPath();
+        c.moveTo(fx - 11, fy);
+        c.lineTo(fx + 11, fy);
+        c.lineTo(fx + swing, fy + 21);
+        c.closePath();
+        c.fill();
+      }
+    }
+
+    // 欄干横木
+    c.strokeStyle = '#7f4f24';
+    c.lineWidth = 8;
+    c.beginPath();
+    for (let x = BRIDGE_LEFT; x <= BRIDGE_RIGHT; x += 15) {
+      const y = getBridgeY(x) - 44;
+      if (x === BRIDGE_LEFT) c.moveTo(x, y);
+      else c.lineTo(x, y);
+    }
+    c.stroke();
+
+    // 欄干支柱 6本 ＆ 擬宝珠 6個
+    POST_XS.forEach(px => {
+      const py = getBridgeY(px);
+      c.fillStyle = '#7f4f24';
+      roundRectPath(c, px - 7, py - 58, 14, 60, 4);
+      c.fill();
+      c.fillStyle = starCount >= 4 ? '#ffd60a' : '#e9c46a';
+      c.beginPath();
+      c.arc(px, py - 62, 9.5, 0, Math.PI * 2);
+      c.fill();
+    });
+
+    // 提灯ライト 6個
+    lanterns.forEach((l, idx) => {
+      const topY = getBridgeY(l.x) - 44;
+      const ang = l.swing + Math.sin(timeSec * 2.2 + l.phase) * 0.06;
+      c.save();
+      c.translate(l.x, topY);
+      c.rotate(ang);
+      c.strokeStyle = '#3d2b24';
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.lineTo(0, 12);
+      c.stroke();
+
+      const glowPower = Math.max(theme.nightFactor, l.tapGlow, theme.duskFactor * 0.48);
+      if (glowPower > 0.05) {
+        const g = c.createRadialGradient(0, 24, 4, 0, 24, 48);
+        g.addColorStop(0, `rgba(255, 209, 102, ${0.75 * glowPower})`);
+        g.addColorStop(1, 'rgba(255, 183, 3, 0)');
+        c.fillStyle = g;
+        c.beginPath();
+        c.arc(0, 24, 48, 0, Math.PI * 2);
+        c.fill();
+      }
+
+      c.fillStyle = glowPower > 0.25 ? '#ffb703' : (idx % 2 === 0 ? '#ff758f' : '#fff3b0');
+      c.beginPath();
+      c.ellipse(0, 24, 13, 16, 0, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#3d2b24';
+      c.fillRect(-7, 7, 14, 4);
+      c.fillRect(-7, 38, 14, 4);
+      c.restore();
+    });
+
+    // 風車 2本
+    pinwheels.forEach(pw => {
+      const by = getBridgeY(pw.x);
+      c.strokeStyle = '#8d5b3c';
+      c.lineWidth = 4;
+      c.beginPath();
+      c.moveTo(pw.x, by);
+      c.lineTo(pw.x, pw.y);
+      c.stroke();
+
+      c.save();
+      c.translate(pw.x, pw.y);
+      c.rotate(pw.angle);
+      for (let i = 0; i < 4; i++) {
+        c.rotate(Math.PI * 0.5);
+        c.fillStyle = i % 2 === 0 ? pw.color1 : pw.color2;
+        c.beginPath();
+        c.moveTo(0, 0);
+        c.arc(9, -6, 11, 0, Math.PI);
+        c.closePath();
+        c.fill();
+      }
+      c.fillStyle = '#ffffff';
+      c.beginPath();
+      c.arc(0, 0, 4, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    });
+
+    // 一本橋のアーチ木板
+    c.save();
+    c.fillStyle = '#6f4518';
+    c.beginPath();
+    for (let x = BRIDGE_LEFT - 14; x <= BRIDGE_RIGHT + 14; x += 14) {
+      const y = getBridgeY(x);
+      if (x === BRIDGE_LEFT - 14) c.moveTo(x, y);
+      else c.lineTo(x, y);
+    }
+    for (let x = BRIDGE_RIGHT + 14; x >= BRIDGE_LEFT - 14; x -= 14) {
+      c.lineTo(x, getBridgeY(x) + 30);
+    }
+    c.closePath();
+    c.fill();
+
+    c.fillStyle = '#c69264';
+    c.beginPath();
+    for (let x = BRIDGE_LEFT - 14; x <= BRIDGE_RIGHT + 14; x += 14) {
+      const y = getBridgeY(x);
+      if (x === BRIDGE_LEFT - 14) c.moveTo(x, y - 4);
+      else c.lineTo(x, y - 4);
+    }
+    for (let x = BRIDGE_RIGHT + 14; x >= BRIDGE_LEFT - 14; x -= 14) {
+      c.lineTo(x, getBridgeY(x) + 11);
+    }
+    c.closePath();
+    c.fill();
+
+    c.strokeStyle = '#8d5b3c';
+    c.lineWidth = 2;
+    for (let x = BRIDGE_LEFT + 18; x < BRIDGE_RIGHT; x += 34) {
+      const y = getBridgeY(x);
+      c.beginPath();
+      c.moveTo(x, y - 3);
+      c.lineTo(x, y + 28);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawSpectatorBirds(c, timeSec) {
+    birds.forEach(b => {
+      const flap = Math.sin(timeSec * 8 + b.phase) * 2;
+      c.save();
+      c.translate(b.x, b.y - b.hop);
+      c.scale(b.dir, 1);
+      c.rotate(b.bow);
+      const r = b.isOwl ? 15 : 12;
+      c.fillStyle = b.body;
+      c.beginPath();
+      c.arc(0, -r + 2, r, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = b.wing;
+      c.beginPath();
+      c.ellipse(-3, -r + 3 + flap * 0.4, r * 0.65, r * 0.42, -0.2, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#ffb703';
+      c.beginPath();
+      c.moveTo(r - 2, -r);
+      c.lineTo(r + 7, -r + 3);
+      c.lineTo(r - 2, -r + 6);
+      c.closePath();
+      c.fill();
+      c.fillStyle = '#1d3557';
+      c.beginPath();
+      c.arc(r * 0.45, -r - 1, b.isOwl ? 3.2 : 2.2, 0, Math.PI * 2);
+      c.fill();
+      c.restore();
+    });
+  }
+
+  function drawAmbientAndFxParticles(c, theme, timeSec) {
+    ambientParticles.forEach((p, idx) => {
+      c.save();
+      c.translate(p.x, p.y);
+      if (theme.nightFactor > 0.45) {
+        const glow = 0.35 + 0.65 * Math.abs(Math.sin(timeSec * 2.5 + p.phase));
+        c.globalAlpha = glow * theme.nightFactor;
+        c.fillStyle = '#d9ed92';
+        c.beginPath();
+        c.arc(0, 0, 5, 0, Math.PI * 2);
+        c.fill();
+        c.globalAlpha *= 0.3;
+        c.beginPath();
+        c.arc(0, 0, 13, 0, Math.PI * 2);
+        c.fill();
+      } else if (theme.duskFactor > 0.45 && idx % 3 === 0) {
+        c.fillStyle = '#e63946';
+        c.fillRect(-8, -1.5, 16, 3);
+        c.fillStyle = 'rgba(255,255,255,0.65)';
+        const wingY = Math.sin(timeSec * 25 + idx) * 4;
+        c.beginPath();
+        c.ellipse(2, -3 + wingY * 0.3, 4, 7, 0.3, 0, Math.PI * 2);
+        c.fill();
+      } else {
+        c.rotate(p.rot);
+        c.fillStyle = '#ffc2d1';
+        c.beginPath();
+        c.ellipse(0, 0, p.size, p.size * 0.6, 0, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+    });
+
+    ripples.forEach(rp => {
+      c.save();
+      c.globalAlpha = rp.alpha;
+      c.strokeStyle = rp.color;
+      c.lineWidth = 4;
+      c.beginPath();
+      c.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+      c.stroke();
+      c.restore();
+    });
+
+    fxParticles.forEach(fp => {
+      c.save();
+      c.globalAlpha = clamp(fp.life, 0, 1);
+      if (fp.type === 'heart') {
+        drawMiniHeart(c, fp.x, fp.y, fp.size, fp.color);
+      } else {
+        drawStarShape(c, fp.x, fp.y, fp.size, fp.size * 0.45, fp.color);
+      }
+      c.restore();
+    });
+  }
+
+  // =========================================================================
+  // 修正点(2)：自分のキャラの背中に常設される「光る輪と下矢印」のドラッグガイド
+  // =========================================================================
+  function drawGlowingBackGuide(c, timeSec) {
+    if (gameState !== 'PLAYER_TURN' || albumOpen) return;
+
+    // キャラの現在の背中の位置にぴったり吸着！
+    const bx = leftActor.backPos.x;
+    const by = leftActor.backPos.y;
+    const pulse = 0.5 + 0.5 * Math.sin(timeSec * 5.2);
+    const slide = (timeSec * 1.45) % 1;
+    const arrowLen = 34 + slide * 44;
+
+    c.save();
+
+    // 1. 背中に輝く二重の光る輪（グロウリング）
+    const glowGrad = c.createRadialGradient(bx, by, 4, bx, by, 38 + pulse * 8);
+    glowGrad.addColorStop(0, 'rgba(255, 243, 176, 0.92)');
+    glowGrad.addColorStop(0.55, 'rgba(255, 209, 102, 0.55)');
+    glowGrad.addColorStop(1, 'rgba(255, 209, 102, 0)');
+    c.fillStyle = glowGrad;
+    c.beginPath();
+    c.arc(bx, by, 38 + pulse * 8, 0, Math.PI * 2);
+    c.fill();
+
+    // 外側の波紋リング
+    const rippleR = 16 + slide * 24;
+    c.strokeStyle = `rgba(255, 255, 255, ${(1 - slide) * 0.85})`;
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.arc(bx, by, rippleR, 0, Math.PI * 2);
+    c.stroke();
+
+    // 背中の中心リング
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 6;
+    c.beginPath();
+    c.arc(bx, by, 16 + pulse * 2.5, 0, Math.PI * 2);
+    c.stroke();
+
+    c.strokeStyle = '#ffb703';
+    c.lineWidth = 3;
+    c.beginPath();
+    c.arc(bx, by, 16 + pulse * 2.5, 0, Math.PI * 2);
+    c.stroke();
+
+    // 2. 光る輪から真下へ伸びる下向きドラッグ矢印（白フチ＋黄金色で視認性抜群）
+    const startY = by + 16;
+    const endY = by + 16 + arrowLen;
+    c.globalAlpha = 0.82 + 0.18 * Math.sin(slide * Math.PI);
+
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 11;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(bx, startY);
+    c.lineTo(bx, endY);
+    c.stroke();
+
+    c.strokeStyle = '#ffb703';
+    c.lineWidth = 6;
+    c.beginPath();
+    c.moveTo(bx, startY);
+    c.lineTo(bx, endY);
+    c.stroke();
+
+    // 矢印の三角ヘッド（2連シェブロン＋先端で「下へ引く」動きが一目瞭然）
+    c.fillStyle = '#ffd166';
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 3;
+    c.beginPath();
+    c.moveTo(bx - 16, endY - 5);
+    c.lineTo(bx + 16, endY - 5);
+    c.lineTo(bx, endY + 17);
+    c.closePath();
+    c.fill();
+    c.stroke();
+
+    // 途中の下向きシェブロンマーク
+    const midChevY = lerp(startY + 6, endY - 10, 0.5);
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.moveTo(bx - 9, midChevY - 5);
+    c.lineTo(bx, midChevY + 4);
+    c.lineTo(bx + 9, midChevY - 5);
+    c.stroke();
+
+    c.restore();
+  }
+
+  // =========================================================================
+  // HUD＆修正点(1)：下の細いコレクション帯（空の丸枠ゼロ・折り畳まれた小さな絵が実際に溜まる！）
+  // =========================================================================
+  function drawHUD(c, theme, timeSec) {
+    // 1. 左上：すれ違えた回数の星トレイ（文字・数字ゼロ）
+    const sbScale = 1 + starBounce * 0.18 * Math.sin(starBounce * Math.PI * 3);
+    c.save();
+    c.translate(28, 20);
+    c.scale(sbScale, sbScale);
+    c.fillStyle = 'rgba(255, 255, 255, 0.86)';
+    c.strokeStyle = '#ffd166';
+    c.lineWidth = 3.5;
+    const trayW = Math.min(430, 86 + Math.min(starCount, 12) * 26);
+    roundRectPath(c, 0, 0, trayW, 54, 27);
+    c.fill();
+    c.stroke();
+
+    drawStarShape(c, 32, 27, 20, 9.5, '#ffb703');
+    drawStarShape(c, 32, 27, 11, 5.5, '#fff3b0');
+
+    const bigCrowns = Math.floor(starCount / 10);
+    const smallStars = starCount % 10;
+    let cursorX = 70;
+    for (let i = 0; i < Math.min(bigCrowns, 5); i++) {
+      const bob = Math.sin(timeSec * 4 + i) * 2.5;
+      drawStarShape(c, cursorX, 27 + bob, 15, 7.5, '#ff595e');
+      drawStarShape(c, cursorX, 27 + bob, 9.5, 4.8, '#ffd166');
+      cursorX += 29;
+    }
+    for (let i = 0; i < smallStars && cursorX < trayW - 14; i++) {
+      const bob = Math.sin(timeSec * 4 + i * 0.6) * 2.5;
+      drawStarShape(c, cursorX, 27 + bob, 11.5, 5.2, '#ffb703');
+      cursorX += 24;
+    }
+    c.restore();
+
+    flyingStars.forEach(fs => {
+      const x = lerp(fs.sx, 60, fs.t);
+      const y = lerp(fs.sy, 47, fs.t) - Math.sin(fs.t * Math.PI) * 110;
+      drawStarShape(c, x, y, 21, 9.5, '#ffd166');
+    });
+
+    // 2. 中央上：お辞儀エスカレート段階ドット（全6段階）
+    c.save();
+    const meterStartX = BRIDGE_CENTER_X - 90;
+    for (let i = 1; i <= MAX_STEPS; i++) {
+      const mx = meterStartX + (i - 1) * 36;
+      const my = 44;
+      const active = currentStep >= i;
+      const r = active ? (i === MAX_STEPS ? 15 : 12) : 8;
+      c.fillStyle = active ? (i === MAX_STEPS ? '#ffd166' : '#ff8fab') : 'rgba(255,255,255,0.48)';
+      c.strokeStyle = '#ffffff';
+      c.lineWidth = 2.5;
+      if (active && i === MAX_STEPS) {
+        drawStarShape(c, mx, my, 16, 7, '#ffd166');
+      } else {
+        c.beginPath();
+        c.arc(mx, my, r, 0, Math.PI * 2);
+        c.fill();
+        c.stroke();
+      }
+    }
+    c.restore();
+
+    // 3. 右上：時間帯切替（朝・昼・夕・夜アイコン）＆音符ボタン
+    c.save();
+    c.translate(1038, 50);
+    c.fillStyle = 'rgba(255, 255, 255, 0.86)';
+    c.strokeStyle = '#90e0ef';
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.arc(0, 0, 30, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    if (theme.phase === 3) {
+      c.fillStyle = '#5e60ce';
+      c.beginPath();
+      c.arc(0, 0, 14, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = 'rgba(255, 255, 255, 0.86)';
+      c.beginPath();
+      c.arc(6, -5, 12, 0, Math.PI * 2);
+      c.fill();
+    } else {
+      c.fillStyle = theme.phase === 2 ? '#ff6d00' : '#ffb703';
+      c.beginPath();
+      c.arc(0, 0, 12, 0, Math.PI * 2);
+      c.fill();
+      c.strokeStyle = c.fillStyle;
+      c.lineWidth = 2.5;
+      for (let k = 0; k < 8; k++) {
+        const a = (k * Math.PI) / 4 + timeSec * 0.6;
+        c.beginPath();
+        c.moveTo(Math.cos(a) * 15, Math.sin(a) * 15);
+        c.lineTo(Math.cos(a) * 20, Math.sin(a) * 20);
+        c.stroke();
+      }
+    }
+    c.restore();
+
+    c.save();
+    c.translate(1132, 50);
+    c.fillStyle = 'rgba(255, 255, 255, 0.86)';
+    c.strokeStyle = soundEnabled ? '#8ac926' : '#adb5bd';
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.arc(0, 0, 30, 0, Math.PI * 2);
+    c.fill();
+    c.stroke();
+    c.fillStyle = soundEnabled ? '#38b000' : '#adb5bd';
+    c.strokeStyle = c.fillStyle;
+    c.lineWidth = 3.5;
+    c.beginPath();
+    c.ellipse(-5, 8, 6.5, 4.5, -0.3, 0, Math.PI * 2);
+    c.fill();
+    c.beginPath();
+    c.moveTo(1, 7);
+    c.lineTo(1, -11);
+    c.lineTo(12, -6);
+    c.stroke();
+    if (!soundEnabled) {
+      c.strokeStyle = '#e63946';
+      c.lineWidth = 4;
+      c.beginPath();
+      c.moveTo(-13, -13);
+      c.lineTo(13, 13);
+      c.stroke();
+    }
+    c.restore();
+
+    // 4. 修正点(1)：下のコレクション帯を細くスリム（高さ54px：Y=788〜842）にし、
+    // 空の丸は一切置かず、実際に集まった「折り畳まれた姿の小さな絵」がずらりと溜まって見える棚！
+    c.save();
+    const stripX = 185;
+    const stripY = 788;
+    const stripW = 845;
+    const stripH = 54;
+
+    c.fillStyle = 'rgba(255, 250, 238, 0.90)';
+    c.strokeStyle = '#d4a373';
+    c.lineWidth = 3;
+    roundRectPath(c, stripX, stripY, stripW, stripH, 27);
+    c.fill();
+    c.stroke();
+
+    // 左端の小さなコレクションリボン星マーク
+    drawStarShape(c, stripX + 26, stripY + stripH * 0.5, 13, 6, '#ffb703');
+
+    // 実際に溜まった「折り畳まれた姿の小さな絵カード」を順番に並べて描画（空の丸枠はゼロ！）
+    const visibleStamps = collectedStamps.slice(-14);
+    for (let i = 0; i < visibleStamps.length; i++) {
+      const st = visibleStamps[i];
+      const sx = getStampSlotX(i, visibleStamps.length);
+      const sy = stripY + stripH * 0.5;
+      const popScale = 1 + Math.sin(st.pop * Math.PI) * 0.38;
+      const gentleWobble = Math.sin(timeSec * 2.6 + i * 0.8) * 0.08 + st.rotOffset;
+
+      c.save();
+      c.translate(sx, sy);
+      c.scale(popScale, popScale);
+
+      // 小さな明るい絵札カード台紙
+      c.fillStyle = '#fff3c4';
+      c.strokeStyle = '#ffb703';
+      c.lineWidth = 2;
+      roundRectPath(c, -22, -21, 44, 42, 11);
+      c.fill();
+      c.stroke();
+
+      // 折り畳まれた姿（毛玉 or 逆さまU字折り畳み）の小さなカラー絵！
+      drawFurball(c, st.animalIdx, 0, 1, 16, gentleWobble, i % 2 === 0 ? 1 : -1, st.poseType);
+      c.restore();
+    }
+
+    // 橋からコレクション帯へ飛んでいく新しい折り畳み絵スタンプ！
+    flyingStamps.forEach(fst => {
+      const fx = lerp(fst.sx, fst.tx, fst.t);
+      const fy = lerp(fst.sy, fst.ty, fst.t) - Math.sin(fst.t * Math.PI) * 95;
+      const sc = lerp(1.35, 1.0, fst.t);
+      c.save();
+      c.translate(fx, fy);
+      c.scale(sc, sc);
+      c.fillStyle = '#fff3c4';
+      c.strokeStyle = '#ffb703';
+      c.lineWidth = 2.5;
+      roundRectPath(c, -22, -21, 44, 42, 11);
+      c.fill();
+      c.stroke();
+      drawFurball(c, fst.animalIdx, 0, 1, 16, fst.t * Math.PI * 2, 1, fst.poseType);
+      c.restore();
+    });
+
+    // 右端の小さな絵本アイコンボタン（大きく広げて眺めたいとき用）
+    c.save();
+    c.translate(stripX + stripW - 34, stripY + stripH * 0.5);
+    c.fillStyle = '#ff9ebb';
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 2.5;
+    roundRectPath(c, -24, -20, 48, 40, 13);
+    c.fill();
+    c.stroke();
+    c.fillStyle = '#ffffff';
+    c.beginPath();
+    c.moveTo(0, -9);
+    c.quadraticCurveTo(-8, -12, -15, -8);
+    c.lineTo(-15, 9);
+    c.quadraticCurveTo(-8, 6, 0, 9);
+    c.quadraticCurveTo(8, 6, 15, 9);
+    c.lineTo(15, -8);
+    c.quadraticCurveTo(8, -12, 0, -9);
+    c.fill();
+    c.strokeStyle = '#ff758f';
+    c.lineWidth = 1.8;
+    c.beginPath();
+    c.moveTo(0, -9);
+    c.lineTo(0, 9);
+    c.stroke();
+    c.restore();
+
+    c.restore();
+  }
+
+  function drawAlbumModal(c, timeSec) {
+    if (!albumOpen) return;
+    c.save();
+    c.fillStyle = 'rgba(15, 23, 42, 0.52)';
+    c.fillRect(-400, -300, W + 800, H + 600);
+
+    const boxX = 140, boxY = 88, boxW = 920, boxH = 655;
+    c.fillStyle = '#fff9f0';
+    c.strokeStyle = '#bc8a5f';
+    c.lineWidth = 8;
+    roundRectPath(c, boxX, boxY, boxW, boxH, 36);
+    c.fill();
+    c.stroke();
+
+    const closeX = boxX + boxW - 42, closeY = boxY + 42;
+    c.fillStyle = '#ff758f';
+    c.beginPath();
+    c.arc(closeX, closeY, 26, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = '#ffffff';
+    c.lineWidth = 5;
+    c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(closeX - 10, closeY - 10);
+    c.lineTo(closeX + 10, closeY + 10);
+    c.moveTo(closeX + 10, closeY - 10);
+    c.lineTo(closeX - 10, closeY + 10);
+    c.stroke();
+
+    drawStarShape(c, boxX + boxW * 0.5 - 45, boxY + 46, 16, 7, '#ffb703');
+    drawMiniHeart(c, boxX + boxW * 0.5, boxY + 50, 16, '#ff758f');
+    drawStarShape(c, boxX + boxW * 0.5 + 45, boxY + 46, 16, 7, '#ffb703');
+
+    for (let i = 0; i < ANIMALS.length; i++) {
+      const col = i % 5;
+      const row = Math.floor(i / 5);
+      const cx = boxX + 135 + col * 162;
+      const cy = boxY + 210 + row * 195;
+
+      const isSelected = albumInspectIdx === i;
+      const bounce = isSelected ? Math.sin(albumInspectBounce * Math.PI) * 0.25 : 0;
+
+      c.save();
+      c.translate(cx, cy);
+      c.scale(1 + bounce, 1 + bounce);
+
+      c.fillStyle = unlockedAnimalFlags[i] ? '#fff3d6' : '#f4ece1';
+      c.strokeStyle = unlockedAnimalFlags[i] ? '#ffb703' : '#dfd3c3';
+      c.lineWidth = 4;
+      roundRectPath(c, -66, -72, 132, 144, 22);
+      c.fill();
+      c.stroke();
+
+      if (unlockedAnimalFlags[i]) {
+        const gentleRoll = Math.sin(timeSec * 2 + i) * 0.22 + (isSelected ? albumInspectBounce * Math.PI * 2 : 0);
+        drawFurball(c, i, 0, -4, 44, gentleRoll, 1, 'furball');
+        drawStarShape(c, 44, -50, 12, 5.5, '#ffb703');
+      } else {
+        // 未遭遇の動物も暗い黒丸ではなく、淡いパステルの可愛いお辞儀シルエットで表示
+        c.globalAlpha = 0.28;
+        drawFurball(c, i, 0, -2, 36, 0, 1, 'upside');
+        c.globalAlpha = 1;
+      }
+      c.restore();
+    }
+
+    const stampY = boxY + boxH - 58;
+    const recent = pairHistory.slice(-7);
+    const startSX = boxX + boxW * 0.5 - ((recent.length - 1) * 108) * 0.5;
+    recent.forEach((ph, idx) => {
+      const px = startSX + idx * 108;
+      c.fillStyle = '#ffe5ec';
+      roundRectPath(c, px - 44, stampY - 25, 88, 50, 16);
+      c.fill();
+      drawFurball(c, ph.leftIdx, px - 18, stampY, 16, 0.2, 1, 'furball');
+      drawFurball(c, ph.rightIdx, px + 18, stampY, 16, -0.2, -1, 'furball');
+    });
+
+    c.restore();
+  }
+
+  // =========================================================================
+  // メイン更新ループ（短い遊びでも朝→昼→夕→夜と新ペア蓄積が届く軽快テンポ！）
+  // =========================================================================
+  let lastTime = performance.now();
+  let elapsedSec = 0;
+
+  function update(dt) {
+    elapsedSec += dt;
+
+    // 時間帯の自動進行を約2倍軽快にし、お辞儀・すれ違い進行と合わせて30〜45秒で朝→昼→夕→夜が一巡する速さに！
+    worldTime = (worldTime + dt * 0.068) % 4;
+
+    const phaseIdx = Math.floor(worldTime) % 4;
+    updateAmbientBGM(dt, phaseIdx);
+
+    waterwheelAngle += dt * 0.9;
+    pinwheels.forEach(pw => {
+      pw.angle += pw.speed * dt;
+      pw.speed = lerp(pw.speed, 1.8, dt * 2.0);
+    });
+    clouds.forEach(cl => {
+      cl.x -= cl.speed * dt;
+      if (cl.x < -160) cl.x = W + 160;
+    });
+    lanterns.forEach(l => {
+      l.swing = lerp(l.swing, 0, dt * 3.0);
+      l.tapGlow = Math.max(0, l.tapGlow - dt * 1.2);
+    });
+
+    birds.forEach(b => {
+      b.bow = lerp(b.bow, b.targetBow, dt * 8);
+      b.hop = Math.max(0, b.hop - dt * 45);
+      if (Math.random() < dt * 0.28) b.hop = 5;
+    });
+
+    fishes.forEach(f => {
+      f.x += f.vx * dt;
+      if (f.x > 1020) { f.x = 1020; f.vx = -Math.abs(f.vx); }
+      if (f.x < 180)  { f.x = 180;  f.vx = Math.abs(f.vx); }
+      if (f.jumpT > 0) {
+        f.jumpT += dt * 1.8;
+        if (f.jumpT >= 1) f.jumpT = 0;
+      } else if (Math.random() < dt * 0.09) {
+        f.jumpT = 0.001;
+        f.jumpH = 36 + Math.random() * 22;
+      }
+    });
+
+    ducks.forEach(d => {
+      d.x += d.vx * dt;
+      if (d.x > 910) { d.x = 910; d.vx = -Math.abs(d.vx); }
+      if (d.x < 250) { d.x = 250; d.vx = Math.abs(d.vx); }
+      d.bow = lerp(d.bow, d.targetBow, dt * 7);
+    });
+
+    // 両岸の見物動物の群れのアニメーション更新
+    bankCrowdSlots.forEach(c => {
+      c.bow = lerp(c.bow, c.targetBow, dt * 7);
+      c.targetBow = lerp(c.targetBow, currentStep * 0.36, dt * 2.2);
+      c.hop = Math.max(0, c.hop - dt * 42);
+      if (Math.random() < dt * 0.18) {
+        c.hop = 5;
+      }
+    });
+
+    ambientParticles.forEach(p => {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += dt * 1.8;
+      if (p.x < -30) p.x = W + 30;
+      if (p.y > 610) {
+        p.y = -20;
+        p.x = Math.random() * W;
+      }
+    });
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r = lerp(rp.r, rp.maxR, dt * 4.8);
+      rp.alpha -= dt * 1.15;
+      if (rp.alpha <= 0) ripples.splice(i, 1);
+    }
+
+    for (let i = fxParticles.length - 1; i >= 0; i--) {
+      const fp = fxParticles[i];
+      fp.x += fp.vx * dt;
+      fp.y += fp.vy * dt;
+      fp.vy += 260 * dt;
+      fp.life -= fp.decay * dt;
+      if (fp.life <= 0) fxParticles.splice(i, 1);
+    }
+
+    for (let i = flyingStars.length - 1; i >= 0; i--) {
+      const fs = flyingStars[i];
+      fs.t += dt * 1.5;
+      if (fs.t >= 1) {
+        flyingStars.splice(i, 1);
+        starCount++;
+        starBounce = 1.0;
+        playPopSound(1.4);
+      }
+    }
+
+    for (let i = flyingStamps.length - 1; i >= 0; i--) {
+      const fst = flyingStamps[i];
+      fst.t += dt * 1.45;
+      if (fst.t >= 1) {
+        flyingStamps.splice(i, 1);
+        collectedStamps.push({
+          animalIdx: fst.animalIdx,
+          poseType: fst.poseType,
+          pop: 1.0,
+          rotOffset: (Math.random() - 0.5) * 0.25
+        });
+        playPopSound(1.25);
+      }
+    }
+
+    collectedStamps.forEach(st => {
+      st.pop = Math.max(0, st.pop - dt * 2.0);
+    });
+
+    starBounce = Math.max(0, starBounce - dt * 2.2);
+    albumInspectBounce = Math.max(0, albumInspectBounce - dt * 2.0);
+
+    [leftActor, rightActor].forEach(act => {
+      act.fold = lerp(act.fold, act.targetFold, Math.min(1, dt * 12));
+      act.wobble = Math.max(0, act.wobble - dt * 2.6);
+      act.emoteTimer = Math.max(0, act.emoteTimer - dt);
+    });
+
+    // ゲーム進行ステートマシン（テンポを磨き上げ、待ち時間のダレを解消！）
+    stateTimer += dt;
+    if (gameState === 'ENTERING') {
+      const leftGoal = BRIDGE_CENTER_X - 78;
+      const rightGoal = BRIDGE_CENTER_X + 78;
+      leftActor.x = lerp(leftActor.x, leftGoal, Math.min(1, dt * 4.5));
+      rightActor.x = lerp(rightActor.x, rightGoal, Math.min(1, dt * 4.5));
+      leftActor.jumpY = Math.abs(Math.sin(elapsedSec * 13)) * 6;
+      rightActor.jumpY = Math.abs(Math.cos(elapsedSec * 13)) * 6;
+
+      if (Math.abs(leftActor.x - leftGoal) < 4 && Math.abs(rightActor.x - rightGoal) < 4) {
+        leftActor.x = leftGoal;
+        rightActor.x = rightGoal;
+        leftActor.jumpY = 0;
+        rightActor.jumpY = 0;
+        leftActor.targetFold = 0.25;
+        rightActor.targetFold = 0.25;
+        leftActor.emoteTimer = 0.6;
+        rightActor.emoteTimer = 0.6;
+        playPopSound(1.0);
+        gameState = 'PLAYER_TURN';
+        stateTimer = 0;
+        idleAutoTimer = 0;
+      }
+    } else if (gameState === 'PLAYER_TURN') {
+      // 放置していても6.5秒ごとに自動でお辞儀が進み、見ているだけでも世界とペアがどんどん展開する
+      if (!pointerActive && !albumOpen) {
+        idleAutoTimer += dt;
+        if (idleAutoTimer >= 6.5) {
+          advancePlayerBow();
+        }
+      }
+    } else if (gameState === 'RIVAL_TURN') {
+      // 相手がテンポ良く対抗お辞儀を返す（0.25秒で反応、0.54秒で自分の番へ！）
+      if (stateTimer >= 0.24 && rightActor.targetFold < currentStep + 0.42) {
+        rightActor.targetFold = currentStep + 0.46;
+        rightActor.wobble = 1.0;
+        rightActor.emoteTimer = 0.7;
+        playBowSound(currentStep, true);
+        triggerChainReaction(currentStep, rightActor.x - 28, getBridgeY(rightActor.x));
+      }
+      if (stateTimer >= 0.54) {
+        gameState = 'PLAYER_TURN';
+        stateTimer = 0;
+      }
+    } else if (gameState === 'ROLLING_PASS') {
+      // 折り畳まれた毛玉のままゴロゴロ転がってすれ違う！
+      const dur = 1.65;
+      const t = clamp(stateTimer / dur, 0, 1);
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+
+      leftActor.x = lerp(BRIDGE_CENTER_X - 78, BRIDGE_RIGHT - 75, ease);
+      rightActor.x = lerp(BRIDGE_CENTER_X + 78, BRIDGE_LEFT + 75, ease);
+      leftActor.rollAngle = ease * Math.PI * 6;
+      rightActor.rollAngle = -ease * Math.PI * 6;
+
+      const crossBell = Math.exp(-Math.pow((t - 0.36) / 0.14, 2));
+      leftActor.jumpY = crossBell * 70;
+      rightActor.jumpY = Math.sin(t * Math.PI * 4) * 6 * (1 - crossBell);
+
+      if (Math.random() < dt * 18) {
+        spawnFx(leftActor.x, getBridgeY(leftActor.x) - leftActor.jumpY - 22, 1, 'star');
+        spawnFx(rightActor.x, getBridgeY(rightActor.x) - 22, 1, 'heart');
+      }
+
+      if (t >= 1) {
+        leftActor.jumpY = 0;
+        rightActor.jumpY = 0;
+        leftActor.fold = 0.4;
+        leftActor.targetFold = 0.2;
+        rightActor.fold = 0.4;
+        rightActor.targetFold = 0.2;
+        leftActor.emoteTimer = 1.0;
+        rightActor.emoteTimer = 1.0;
+
+        spawnFx(leftActor.x, getBridgeY(leftActor.x) - 42, 14, 'star');
+        spawnFx(rightActor.x, getBridgeY(rightActor.x) - 42, 14, 'heart');
+        playPopSound(1.25);
+
+        // 溜まるもの1：すれ違えた星が飛んでいく
+        flyingStars.push({ sx: BRIDGE_CENTER_X, sy: getBridgeY(BRIDGE_CENTER_X) - 65, t: 0 });
+
+        // 溜まるもの2：折り畳まれた毛玉姿の小さなカラー絵が2匹分とも下のコレクション棚へ飛んでいって実際に並ぶ！
+        enqueueCollectedStamp(leftActor.animalIdx, 'furball', leftActor.x, getBridgeY(leftActor.x) - 35);
+        enqueueCollectedStamp(rightActor.animalIdx, 'furball', rightActor.x, getBridgeY(rightActor.x) - 35);
+
+        pairHistory.push({
+          leftIdx: leftActor.animalIdx,
+          rightIdx: rightActor.animalIdx
+        });
+
+        // すれ違い達成ごとに時間帯がしっかり次の段階（朝→昼→夕方→夜）へ進むので、短い遊びでも全4段階を体験できる！
+        worldTime = (worldTime + 0.52) % 4;
+
+        gameState = 'UNROLL_EXIT';
+        stateTimer = 0;
+      }
+    } else if (gameState === 'UNROLL_EXIT') {
+      if (stateTimer > 0.45) {
+        leftActor.x += 260 * dt;
+        rightActor.x -= 260 * dt;
+        leftActor.jumpY = Math.abs(Math.sin(elapsedSec * 13)) * 5;
+        rightActor.jumpY = Math.abs(Math.cos(elapsedSec * 13)) * 5;
+      }
+      if (stateTimer >= 1.15) {
+        setupNextPair();
+      }
+    }
+  }
+
+  function render() {
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.translate(viewOffsetX, viewOffsetY);
+    ctx.scale(viewScale, viewScale);
+
+    const theme = getBlendedTheme(worldTime);
+
+    // 1. 空・太陽/月・雲・里山
+    drawSkyAndHills(ctx, theme, elapsedSec);
+
+    // 2. 少し狭めて引き締めた川・水車・岩・睡蓮・魚8匹・アヒル2羽
+    drawRiverAndWaterDecor(ctx, theme, elapsedSec);
+
+    // 3. 広い両岸の土手・桜・柳・最初から賑やかに見守る見物動物の群れ！
+    drawBanksTreesAndCrowd(ctx, theme, elapsedSec);
+
+    // 4. 一本橋・欄干・擬宝珠・提灯・風車・ガーランド
+    drawBridgeBackAndDeck(ctx, theme, elapsedSec);
+
+    // 5. 観客の小鳥たち 8羽
+    drawSpectatorBirds(ctx, elapsedSec);
+
+    // 6. 橋の上で譲り合い折り畳まれる主役2匹（大きめサイズ）
+    drawFoldingActor(ctx, rightActor, elapsedSec);
+    drawFoldingActor(ctx, leftActor, elapsedSec);
+
+    // 7. 花びら・ホタル・礼儀波動・キラキラ粒子
+    drawAmbientAndFxParticles(ctx, theme, elapsedSec);
+
+    // 8. キャラの背中に常設した光る輪と下向きドラッグ矢印ガイド
+    drawGlowingBackGuide(ctx, elapsedSec);
+
+    // 9. スリムで実際に折り畳み絵が溜まる下部コレクション棚＆上部HUD＆絵本モーダル
+    drawHUD(ctx, theme, elapsedSec);
+    drawAlbumModal(ctx, elapsedSec);
+
+    ctx.restore();
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
