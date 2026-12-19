@@ -1,0 +1,3791 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>ゆび を おいだす</title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #e9dfd1;
+    touch-action: none;
+    font-family: "Hiragino Maru Gothic ProN", "Rounded Mplus 1c", sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  let W = 1180;
+  let H = 820;
+  let DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+  // =========================================================
+  // Web Audio API シンセサイザー（外部音源ゼロ・優しい音色）
+  // =========================================================
+  const Sound = {
+    ctx: null,
+    muted: false,
+    lastPushSound: 0,
+    lastClinkSound: 0,
+    lastChainSound: 0,
+
+    init() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume();
+      }
+    },
+
+    tone(freq, type, dur, vol = 0.1, slideTo = null, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (slideTo !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), now + dur);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(vol, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    },
+
+    tap() {
+      this.tone(540, 'sine', 0.1, 0.12, 880);
+      this.tone(1080, 'triangle', 0.06, 0.05, 1360, 0.02);
+    },
+
+    clink(intensity = 1) {
+      const t = performance.now();
+      if (t - this.lastClinkSound < 45) return;
+      this.lastClinkSound = t;
+      const base = 1320 + Math.random() * 480;
+      this.tone(base, 'sine', 0.065, Math.min(0.08, 0.035 * intensity), base * 1.07);
+    },
+
+    collect(combo = 0) {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      const baseIdx = Math.min(combo % 3, 2);
+      this.tone(notes[baseIdx], 'sine', 0.15, 0.12);
+      this.tone(notes[baseIdx + 1], 'triangle', 0.17, 0.1, null, 0.055);
+      this.tone(notes[baseIdx + 2], 'sine', 0.24, 0.12, null, 0.11);
+    },
+
+    chainAlert() {
+      const t = performance.now();
+      if (t - this.lastChainSound < 160) return;
+      this.lastChainSound = t;
+      this.tone(660, 'triangle', 0.075, 0.085, 960);
+      this.tone(960, 'sine', 0.085, 0.065, 1240, 0.045);
+    },
+
+    pushBump() {
+      const t = performance.now();
+      if (t - this.lastPushSound < 85) return;
+      this.lastPushSound = t;
+      const f = 180 + Math.random() * 95;
+      this.tone(f, 'triangle', 0.085, 0.1, f * 0.6);
+    },
+
+    evictFanfare() {
+      this.tone(230, 'sawtooth', 0.2, 0.08, 590);
+      this.tone(392, 'triangle', 0.13, 0.11, null, 0.11);
+      this.tone(523.25, 'triangle', 0.13, 0.11, null, 0.21);
+      this.tone(659.25, 'sine', 0.26, 0.13, 720, 0.31);
+    },
+
+    stageChange() {
+      this.tone(440, 'sine', 0.32, 0.07, 554.37);
+      this.tone(659.25, 'sine', 0.42, 0.07, 880, 0.11);
+    },
+
+    badgePop(speciesIdx = 0) {
+      const pitches = [480, 620, 560, 760, 680, 420, 510];
+      const p = pitches[speciesIdx % pitches.length];
+      this.tone(p, 'triangle', 0.11, 0.11, p * 1.35);
+    }
+  };
+
+  // =========================================================
+  // 短い遊びでもしっかり場面変化が届く4段階（朝→昼の庭→夕方の海辺→夜の星空）
+  // =========================================================
+  const STAGES = [
+    {
+      id: 'morning',
+      skyTop: '#cdeffd',
+      skyBot: '#fff9e6',
+      deskTop: '#ffffff',
+      deskBot: '#eee5d8',
+      deskSide: '#cbb89d',
+      deskRim: '#dfd1be',
+      grainCol: 'rgba(185, 160, 130, 0.16)',
+      matMain: '#ffd6e0',
+      matStripe: '#ffeff3',
+      drinkColor: '#fff6db',
+      particleType: 'sparkle'
+    },
+    {
+      id: 'noon',
+      skyTop: '#9be15d',
+      skyBot: '#00e3ae',
+      deskTop: '#e7f5cf',
+      deskBot: '#c7dfa2',
+      deskSide: '#8ea865',
+      deskRim: '#a9c67c',
+      grainCol: 'rgba(110, 145, 70, 0.22)',
+      matMain: '#fff099',
+      matStripe: '#ffffff',
+      drinkColor: '#ffe14d',
+      particleType: 'leaf'
+    },
+    {
+      id: 'evening',
+      skyTop: '#ff7e5f',
+      skyBot: '#feb47b',
+      deskTop: '#ffe0c2',
+      deskBot: '#f0a57e',
+      deskSide: '#b56345',
+      deskRim: '#d9825f',
+      grainCol: 'rgba(148, 76, 48, 0.24)',
+      matMain: '#7bdff2',
+      matStripe: '#e2f9fd',
+      drinkColor: '#ff8c42',
+      particleType: 'bubble'
+    },
+    {
+      id: 'night',
+      skyTop: '#0f172a',
+      skyBot: '#1e293b',
+      deskTop: '#2a396b',
+      deskBot: '#1a244a',
+      deskSide: '#101733',
+      deskRim: '#435899',
+      grainCol: 'rgba(130, 160, 235, 0.18)',
+      matMain: '#4c3b78',
+      matStripe: '#635096',
+      drinkColor: '#7a4b32',
+      particleType: 'star'
+    }
+  ];
+
+  // 短い遊び（約30〜40秒）でも4段階すべてを体験できるよう、時間＋アクションでサクサク進行！
+  const STAGE_DURATION = 11.5;
+
+  // =========================================================
+  // ビー玉のカラーパレット（8種類）
+  // =========================================================
+  const MARBLE_PALETTES = [
+    { core: '#38bdf8', mid: '#0284c7', rim: '#bae6fd', swirl: '#ffffff' },
+    { core: '#fb7185', mid: '#e11d48', rim: '#fecdd3', swirl: '#fff1f2' },
+    { core: '#34d399', mid: '#059669', rim: '#a7f3d0', swirl: '#ecfdf5' },
+    { core: '#fbbf24', mid: '#d97706', rim: '#fef08a', swirl: '#fffbeb' },
+    { core: '#c084fc', mid: '#7c3aed', rim: '#e9d5ff', swirl: '#faf5ff' },
+    { core: '#fb923c', mid: '#ea580c', rim: '#fed7aa', swirl: '#fff7ed' },
+    { core: '#2dd4bf', mid: '#0d9488', rim: '#99f6e4', swirl: '#f0fdfa' },
+    { core: '#f472b6', mid: '#db2777', rim: '#fbcfe8', swirl: '#fef08a' }
+  ];
+
+  // =========================================================
+  // 動物7種類の定義（全身・手足・翼・ハサミ付きで大きく生き生き描画！）
+  // =========================================================
+  const SPECIES = [
+    { id: 'crow',     color: '#2b3044', accent: '#ffb703', radius: 31, speed: 195, pushForce: 320, unlockAt: 0 }, // 0: 怒ったカラス（翼バサバサ全身飛行）
+    { id: 'crab',     color: '#ef476f', accent: '#ffd166', radius: 29, speed: 165, pushForce: 295, unlockAt: 0 }, // 1: カニ（両腕の大きなハサミでグイ押し）
+    { id: 'cat',      color: '#f4a261', accent: '#fff3e6', radius: 34, speed: 185, pushForce: 365, unlockAt: 0 }, // 2: ネコ（胴体＋前足肉球ツッパリ押し）
+    { id: 'ant',      color: '#b55239', accent: '#ffe5d9', radius: 24, speed: 155, pushForce: 260, unlockAt: 0 }, // 3: アリの行列（頭・胸・腹の3節全身×4匹隊列）
+    { id: 'hamster',  color: '#e9c46a', accent: '#ffffff', radius: 30, speed: 175, pushForce: 310, unlockAt: 1 }, // 4: ハムスター（ぷっくり全身＋手足ジタバタ押し）
+    { id: 'frog',     color: '#52b788', accent: '#d8f3dc', radius: 31, speed: 175, pushForce: 345, unlockAt: 2 }, // 5: カエル（長い後ろ足キック＆両手押し）
+    { id: 'hedgehog', color: '#7f5539', accent: '#ede0d4', radius: 33, speed: 205, pushForce: 405, unlockAt: 3 }  // 6: ハリネズミ（トゲトゲ背中＆四つ足重戦車）
+  ];
+
+  // =========================================================
+  // 上の帯は極力スリム（52px）にし、アイコンを大きく密に並べる！
+  // =========================================================
+  const TOP_BAR_H = 52;
+
+  const state = {
+    time: 0,
+    stageTimer: 0,
+    stageIndex: 0,
+    nextStageIndex: 1,
+    stageBlend: 0,
+
+    // 溜まるもの(a): 箱に集められたビー玉
+    collectedCount: 0,
+    collectedHistory: [],
+
+    // 溜まるもの(b): 指を押し出した回数で増える得意げな動物の顔コレクション
+    evictCount: 0,
+    smugBadges: [],
+
+    accumulationLevel: 0,
+
+    marbles: [],       // 常時30個前後（25個以上保証）
+    animals: [],       // 常時12〜22体（6種以上・同時10体以上保証）
+    furnitures: [],    // 立体的な箱や家具 9個（8個以上保証）
+    decorations: [],   // 立体的な机の飾り 20個（15個以上保証）
+    ambientParts: [],  // 場面ごとの光・葉・泡・星パーティクル
+    chainLinks: [],    // 近くの動物へ興奮が伝播する連鎖ビーム演出
+    effects: [],
+
+    finger: {
+      active: false,
+      pointerId: null,
+      rawX: 0,
+      rawY: 0,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      pushX: 0,
+      pushY: 0,
+      grabbedMarbles: [],
+      touchTime: 0,
+      pushStress: 0,
+      evictedPop: null
+    },
+
+    // 欠陥1修正：タイトルタグは左下の隅に小さく表示し、開始1.1秒（または最初のタッチ）ですぐ消える！
+    cornerTagTimer: 1.15,
+    soundBtn: { x: 0, y: 0, r: 19 },
+    stageBtn: { x: 0, y: 0, w: 124, h: 42 }
+  };
+
+  // =========================================================
+  // ユーティリティ関数
+  // =========================================================
+  function clamp(v, min, max) {
+    return v < min ? min : (v > max ? max : v);
+  }
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function dist(x1, y1, x2, y2) {
+    return Math.hypot(x2 - x1, y2 - y1);
+  }
+  function rand(min, max) {
+    return min + Math.random() * (max - min);
+  }
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  function lerpColor(hexA, hexB, t) {
+    const a = hexToRgb(hexA);
+    const b = hexToRgb(hexB);
+    return `rgb(${Math.round(lerp(a[0], b[0], t))},${Math.round(lerp(a[1], b[1], t))},${Math.round(lerp(a[2], b[2], t))})`;
+  }
+
+  // 遊びのアクション（ビー玉収集・追い出し）でも段階をグッと前に進める
+  function advanceStageProgress(secondsBoost) {
+    state.stageTimer += secondsBoost;
+  }
+
+  // =========================================================
+  // 立体的な家具（9個）と飾り（20個）のレイアウト構築
+  // =========================================================
+  function getDeskBounds() {
+    // 奥に窓辺・庭・海・夜空の背景帯を見せ、手前に厚みのある立体天板を配置
+    const horizonH = 44;
+    return {
+      left: 22,
+      right: W - 22,
+      top: TOP_BAR_H + horizonH,
+      bottom: H - 24,
+      thickness: 18
+    };
+  }
+
+  function buildDeskLayout() {
+    const desk = getDeskBounds();
+    const playW = desk.right - desk.left;
+    const playH = desk.bottom - desk.top;
+    const cx = desk.left + playW * 0.5;
+    const cy = desk.top + playH * 0.5;
+
+    // 立体的な箱や家具 9個（側面厚み・縁・影・内部奥行きつき）
+    state.furnitures = [
+      // 1. メインの木枠ベルベット宝石箱（ゴール箱1）
+      {
+        id: 'mainBox',
+        type: 'goalBox',
+        x: cx - playW * 0.14,
+        y: cy - playH * 0.03,
+        w: 144,
+        h: 112,
+        r: 64,
+        wallColor: '#e63946',
+        sideColor: '#9e1926',
+        rimColor: '#ffd166',
+        innerColor: '#590d22',
+        storedMarbles: [],
+        pulse: 0
+      },
+      // 2. お星さまの深底コレクション箱（ゴール箱2）
+      {
+        id: 'starTray',
+        type: 'goalTray',
+        x: desk.right - 148,
+        y: desk.bottom - 108,
+        w: 132,
+        h: 104,
+        r: 58,
+        wallColor: '#219ebc',
+        sideColor: '#126782',
+        rimColor: '#fde047',
+        innerColor: '#023047',
+        storedMarbles: [],
+        pulse: 0
+      },
+      // 3. 木製ガチャ風ビー玉ディスペンサー（補充口つき立体箱）
+      {
+        id: 'dispenser',
+        type: 'dispenser',
+        x: desk.left + 84,
+        y: desk.top + 74,
+        w: 102,
+        h: 90,
+        r: 50,
+        spoutPop: 0
+      },
+      // 4. 立体円筒ペン＆ハサミ立て
+      {
+        id: 'penStand',
+        type: 'roundProp',
+        kind: 'penStand',
+        x: desk.right - 96,
+        y: desk.top + 76,
+        r: 44
+      },
+      // 5. 取っ手つき立体ミニ引き出しチェスト
+      {
+        id: 'miniChest',
+        type: 'rectProp',
+        kind: 'miniChest',
+        x: desk.left + 92,
+        y: desk.bottom - 88,
+        w: 114,
+        h: 82,
+        r: 52
+      },
+      // 6. ソーサー＆厚み付きマグカップ（時間帯で中身が変化）
+      {
+        id: 'mug',
+        type: 'roundProp',
+        kind: 'mug',
+        x: cx + playW * 0.23,
+        y: desk.top + 84,
+        r: 42
+      },
+      // 7. 立体積み木のアーチ橋（柱に厚みがあり、下をビー玉がくぐる！）
+      {
+        id: 'archBridge',
+        type: 'arch',
+        x: cx + playW * 0.13,
+        y: cy + playH * 0.15,
+        w: 146,
+        h: 58,
+        pillarR: 22
+      },
+      // 8. 素焼き鉢の立体ミニ観葉植物（夜は光る星の花）
+      {
+        id: 'plantPot',
+        type: 'roundProp',
+        kind: 'plantPot',
+        x: cx - playW * 0.34,
+        y: cy + playH * 0.03,
+        r: 40
+      },
+      // 9. 背表紙とページの厚みが見える重ね絵本
+      {
+        id: 'bookStack',
+        type: 'rectProp',
+        kind: 'bookStack',
+        x: cx + playW * 0.03,
+        y: desk.top + 68,
+        w: 108,
+        h: 74,
+        r: 48
+      }
+    ];
+
+    if (state.collectedHistory.length > 0) {
+      const box1 = state.furnitures[0];
+      const box2 = state.furnitures[1];
+      state.collectedHistory.forEach((pIdx, idx) => {
+        const target = idx % 3 === 2 ? box2 : box1;
+        if (target.storedMarbles.length < 30) {
+          target.storedMarbles.push({
+            paletteIdx: pIdx,
+            ox: rand(-target.w * 0.28, target.w * 0.28),
+            oy: rand(-target.h * 0.2, target.h * 0.22)
+          });
+        }
+      });
+    }
+
+    // 立体感のある机の飾り小物 20個（消しゴム・積み木サイコロ・クレヨン・巻き貝・ヒトデ・花・ボタン等）
+    const decoKinds = [
+      'crayonRed', 'crayonBlue', 'crayonYellow', 'crayonGreen',
+      'eraserBlock', 'woodCube1', 'woodCube2',
+      'flowerPink', 'flowerWhite', 'flowerYellow',
+      'leaf1', 'leaf2',
+      'shellSpiral', 'shellClam', 'shellPink',
+      'starfishOrange', 'starfishCoral',
+      'buttonStar', 'buttonRound1', 'buttonRound2'
+    ];
+
+    state.decorations = [];
+    for (let i = 0; i < 20; i++) {
+      let px = 0;
+      let py = 0;
+      let tries = 0;
+      do {
+        px = rand(desk.left + 44, desk.right - 44);
+        py = rand(desk.top + 38, desk.bottom - 38);
+        tries++;
+      } while (isInsideFurniture(px, py, 42) && tries < 45);
+
+      state.decorations.push({
+        kind: decoKinds[i],
+        x: px,
+        y: py,
+        angle: rand(-0.6, 0.6),
+        wiggle: 0,
+        scale: rand(0.95, 1.18)
+      });
+    }
+  }
+
+  function isInsideFurniture(x, y, pad = 22) {
+    for (const f of state.furnitures) {
+      if (f.type === 'arch') {
+        if (dist(x, y, f.x - f.w * 0.38, f.y) < f.pillarR + pad) return true;
+        if (dist(x, y, f.x + f.w * 0.38, f.y) < f.pillarR + pad) return true;
+      } else {
+        const r = f.r || 44;
+        if (dist(x, y, f.x, f.y) < r + pad) return true;
+      }
+    }
+    return false;
+  }
+
+  // =========================================================
+  // ビー玉の生成・補充（常時30個前後・25個以上保証）
+  // =========================================================
+  function spawnMarble(fromDispenser = false) {
+    const desk = getDeskBounds();
+    let x, y, vx = 0, vy = 0;
+
+    if (fromDispenser) {
+      const disp = state.furnitures.find(f => f.id === 'dispenser');
+      if (disp) {
+        x = disp.x + 44;
+        y = disp.y + 30;
+        vx = rand(105, 210);
+        vy = rand(50, 155);
+        disp.spoutPop = 1;
+      } else {
+        x = desk.left + 100;
+        y = desk.top + 80;
+      }
+    } else {
+      let tries = 0;
+      do {
+        x = rand(desk.left + 45, desk.right - 45);
+        y = rand(desk.top + 36, desk.bottom - 42);
+        tries++;
+      } while (isInsideFurniture(x, y, 30) && tries < 50);
+      vx = rand(-28, 28);
+      vy = rand(-28, 28);
+    }
+
+    const isRainbow = (state.collectedCount > 0 && Math.random() < 0.15);
+    const paletteIdx = Math.floor(Math.random() * MARBLE_PALETTES.length);
+
+    state.marbles.push({
+      x,
+      y,
+      vx,
+      vy,
+      r: isRainbow ? 19.5 : rand(15.5, 17.8),
+      paletteIdx,
+      isRainbow,
+      rot: rand(0, Math.PI * 2),
+      sparklePhase: rand(0, Math.PI * 2),
+      grabbed: false,
+      hopZ: fromDispenser ? 14 : 0,
+      hopVZ: fromDispenser ? 68 : 0
+    });
+  }
+
+  function ensureMarbleCount() {
+    const TARGET_MARBLES = 30;
+    if (state.marbles.length < 27) {
+      spawnMarble(true);
+    }
+    while (state.marbles.length < TARGET_MARBLES && state.time < 0.2) {
+      spawnMarble(false);
+    }
+  }
+
+  // =========================================================
+  // 動物たちの生成・補充（7種・全身で大きく12〜20体）
+  // =========================================================
+  function getTargetAnimalCount() {
+    return Math.min(20, 12 + Math.floor(state.evictCount * 1.3));
+  }
+
+  function getUnlockedSpeciesList() {
+    const list = [];
+    for (let i = 0; i < SPECIES.length; i++) {
+      if (state.evictCount >= SPECIES[i].unlockAt || state.stageIndex >= SPECIES[i].unlockAt) {
+        list.push(i);
+      }
+    }
+    if (list.length < 6) {
+      for (let i = 0; i < 6; i++) {
+        if (!list.includes(i)) list.push(i);
+      }
+    }
+    return list;
+  }
+
+  function spawnAnimal(forceSpeciesIdx = null) {
+    const desk = getDeskBounds();
+    const unlocked = getUnlockedSpeciesList();
+    const speciesIdx = forceSpeciesIdx !== null
+      ? forceSpeciesIdx
+      : unlocked[Math.floor(Math.random() * unlocked.length)];
+
+    const edge = Math.floor(Math.random() * 4);
+    let x, y;
+    if (state.time < 0.2) {
+      let tries = 0;
+      do {
+        x = rand(desk.left + 60, desk.right - 60);
+        y = rand(desk.top + 50, desk.bottom - 50);
+        tries++;
+      } while (isInsideFurniture(x, y, 42) && tries < 30);
+    } else {
+      if (edge === 0) { x = rand(desk.left + 50, desk.right - 50); y = desk.top + 22; }
+      else if (edge === 1) { x = rand(desk.left + 50, desk.right - 50); y = desk.bottom - 26; }
+      else if (edge === 2) { x = desk.left + 26; y = rand(desk.top + 35, desk.bottom - 35); }
+      else { x = desk.right - 26; y = rand(desk.top + 35, desk.bottom - 35); }
+    }
+
+    const sp = SPECIES[speciesIdx];
+    const trail = [];
+    if (sp.id === 'ant') {
+      for (let k = 0; k < 3; k++) {
+        trail.push({ x: x - (k + 1) * 20, y, facing: 0 });
+      }
+    }
+
+    state.animals.push({
+      speciesIdx,
+      x,
+      y,
+      vx: rand(-45, 45),
+      vy: rand(-45, 45),
+      facing: rand(0, Math.PI * 2),
+      animPhase: rand(0, Math.PI * 2),
+      wanderAngle: rand(0, Math.PI * 2),
+      wanderTimer: rand(0.6, 2.8),
+      sleepTimer: 0,
+
+      excitedTimer: 0,      // 連鎖興奮タイマー
+      pushingContact: 0,    // 指に密着して手足でグイグイ押している状態（0〜1）
+      calledHop: 0,         // 仲間から呼ばれて「ピョン！」と反応する視覚ホップ
+      chainCooldown: 0,
+      scatterTimer: 0,
+      celebrateTimer: 0,
+
+      pounceCharge: 0,
+      jumpZ: 0,
+      jumpVZ: 0,
+      flankSign: Math.random() < 0.5 ? -1 : 1,
+      trail
+    });
+  }
+
+  function ensureAnimals() {
+    if (state.animals.length === 0) {
+      for (let s = 0; s < 6; s++) {
+        spawnAnimal(s);
+      }
+      while (state.animals.length < 12) {
+        spawnAnimal(Math.floor(Math.random() * 6));
+      }
+      return;
+    }
+
+    const target = getTargetAnimalCount();
+    if ((state.evictCount >= 2 || state.stageIndex >= 2) && !state.animals.some(a => a.speciesIdx === 6)) {
+      spawnAnimal(6);
+    }
+    while (state.animals.length < target) {
+      spawnAnimal();
+    }
+  }
+
+  // =========================================================
+  // 環境パーティクル初期化
+  // =========================================================
+  function initAmbientParticles() {
+    state.ambientParts = [];
+    for (let i = 0; i < 28; i++) {
+      state.ambientParts.push({
+        x: rand(0, W),
+        y: rand(TOP_BAR_H, H),
+        vx: rand(-20, 24),
+        vy: rand(-15, 25),
+        size: rand(3.5, 8.5),
+        phase: rand(0, Math.PI * 2),
+        rot: rand(0, Math.PI * 2)
+      });
+    }
+  }
+
+  // =========================================================
+  // 視覚的に一目でわかる連鎖＆エフェクト
+  // =========================================================
+  function addRipple(x, y, color, maxR = 80, lineWidth = 4.5) {
+    state.effects.push({
+      type: 'ripple',
+      x, y,
+      r: 10,
+      maxR,
+      color,
+      lineWidth,
+      t: 0,
+      dur: 0.44
+    });
+  }
+
+  function addBurstStars(x, y, count = 10, palette = ['#fde047', '#fb7185', '#38bdf8', '#34d399']) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + rand(-0.25, 0.25);
+      const spd = rand(90, 250);
+      state.effects.push({
+        type: 'star',
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: rand(6.5, 13.5),
+        rot: rand(0, Math.PI * 2),
+        color: palette[i % palette.length],
+        t: 0,
+        dur: rand(0.45, 0.75)
+      });
+    }
+  }
+
+  // 欠陥3修正：1体が指に触れると、近くの動物へ「呼びかけ電撃ライン＋！！マーク＋ジャンプ急行」がはっきり見える連鎖！
+  function triggerChainExcitement(sourceAnimal) {
+    if (sourceAnimal.chainCooldown > 0) return;
+    sourceAnimal.excitedTimer = 3.0;
+    sourceAnimal.chainCooldown = 0.95;
+    Sound.chainAlert();
+
+    const CHAIN_RADIUS = 250;
+    addRipple(sourceAnimal.x, sourceAnimal.y, '#ff4d6d', CHAIN_RADIUS, 5.5);
+    state.effects.push({
+      type: 'alertMark',
+      x: sourceAnimal.x,
+      y: sourceAnimal.y - 38,
+      t: 0,
+      dur: 0.58
+    });
+
+    for (const other of state.animals) {
+      if (other === sourceAnimal) continue;
+      const d = dist(sourceAnimal.x, sourceAnimal.y, other.x, other.y);
+      if (d < CHAIN_RADIUS) {
+        const wasCalm = other.excitedTimer <= 0.15;
+        other.excitedTimer = 2.9;
+        other.sleepTimer = 0;
+        other.scatterTimer = 0;
+
+        // 仲間同士を結ぶ連鎖コール波線を表示！
+        state.chainLinks.push({
+          ax: sourceAnimal.x,
+          ay: sourceAnimal.y,
+          target: other,
+          t: 0,
+          dur: 0.45
+        });
+
+        if (wasCalm) {
+          other.jumpVZ = Math.max(other.jumpVZ, 95); // 呼ばれた動物が「ピョン！」と跳ねて駆けつける！
+          state.effects.push({
+            type: 'alertMark',
+            x: other.x,
+            y: other.y - 36,
+            t: -0.06,
+            dur: 0.55
+          });
+
+          // 二次連鎖：さらに隣の仲間も呼んで大集団で押しに来る！
+          for (const third of state.animals) {
+            if (third !== other && third !== sourceAnimal && third.excitedTimer <= 0.1 && dist(other.x, other.y, third.x, third.y) < 155) {
+              third.excitedTimer = 2.5;
+              third.sleepTimer = 0;
+              third.jumpVZ = 80;
+              state.chainLinks.push({
+                ax: other.x,
+                ay: other.y,
+                target: third,
+                t: -0.08,
+                dur: 0.45
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // =========================================================
+  // タップ操作（精密操作不要・常に確実に効く！）
+  // =========================================================
+  function applyInstantTapAction(tx, ty) {
+    Sound.tap();
+    addRipple(tx, ty, '#38bdf8', 82, 4.5);
+
+    for (const d of state.decorations) {
+      if (dist(tx, ty, d.x, d.y) < 66) {
+        d.wiggle = 1;
+      }
+    }
+
+    const goalBoxes = state.furnitures.filter(f => f.type === 'goalBox' || f.type === 'goalTray');
+    const hitMarbles = [];
+    for (const m of state.marbles) {
+      const d = dist(tx, ty, m.x, m.y);
+      if (d < 90) {
+        hitMarbles.push({ m, d });
+      }
+    }
+    hitMarbles.sort((a, b) => a.d - b.d);
+
+    for (let i = 0; i < Math.min(3, hitMarbles.length); i++) {
+      const m = hitMarbles[i].m;
+      let nearestGoal = goalBoxes[0];
+      let bestDist = Infinity;
+      for (const g of goalBoxes) {
+        const gd = dist(m.x, m.y, g.x, g.y);
+        if (gd < bestDist) {
+          bestDist = gd;
+          nearestGoal = g;
+        }
+      }
+      if (nearestGoal) {
+        const ang = Math.atan2(nearestGoal.y - m.y, nearestGoal.x - m.x) + rand(-0.12, 0.12);
+        const power = i === 0 ? 390 : 285;
+        m.vx = Math.cos(ang) * power;
+        m.vy = Math.sin(ang) * power;
+        m.hopZ = 7;
+        m.hopVZ = 50;
+      }
+    }
+
+    for (const a of state.animals) {
+      const d = dist(tx, ty, a.x, a.y);
+      if (d < 92) {
+        const ang = Math.atan2(a.y - ty, a.x - tx);
+        a.vx += Math.cos(ang) * 205;
+        a.vy += Math.sin(ang) * 205;
+        a.scatterTimer = 0.26;
+      }
+    }
+  }
+
+  // =========================================================
+  // 指が机の端へ追い出された時のイベント（罰なし・大きなドヤ顔コレクション獲得！）
+  // =========================================================
+  function evictFinger(leaderAnimal) {
+    const fg = state.finger;
+    if (!fg.active) return;
+
+    Sound.evictFanfare();
+
+    for (const m of fg.grabbedMarbles) {
+      m.grabbed = false;
+      m.vx = rand(-170, 170);
+      m.vy = rand(-170, 170);
+      m.hopZ = 12;
+      m.hopVZ = 80;
+    }
+    fg.grabbedMarbles = [];
+
+    const evictX = fg.x;
+    const evictY = fg.y;
+
+    const centerX = W * 0.5;
+    const centerY = (TOP_BAR_H + H) * 0.5;
+    const outAng = Math.atan2(evictY - centerY, evictX - centerX);
+    fg.evictedPop = {
+      x: evictX,
+      y: evictY,
+      vx: Math.cos(outAng) * 440,
+      vy: Math.sin(outAng) * 440 - 130,
+      rot: 0,
+      vrot: (Math.random() < 0.5 ? -1 : 1) * 11,
+      t: 0,
+      dur: 0.75
+    };
+
+    // 操作そのものを奪い取る！
+    fg.active = false;
+    fg.pointerId = null;
+    fg.pushX = 0;
+    fg.pushY = 0;
+    fg.pushStress = 0;
+
+    state.evictCount++;
+    state.accumulationLevel = Math.min(7, Math.floor(state.evictCount / 2) + 1);
+
+    // 追い出しが発生すると時間帯の進行もグッと進む！
+    advanceStageProgress(2.8);
+
+    const chosenSpecies = leaderAnimal ? leaderAnimal.speciesIdx : 0;
+    for (const a of state.animals) {
+      a.excitedTimer = 0;
+      a.pushingContact = 0;
+      if (dist(a.x, a.y, evictX, evictY) < 250) {
+        a.celebrateTimer = 1.4;
+        a.jumpVZ = 125;
+      } else {
+        a.scatterTimer = 1.0;
+      }
+    }
+
+    addBurstStars(evictX, evictY, 18, ['#ffd166', '#ff758f', '#38bdf8', '#a7f3d0']);
+    addRipple(evictX, evictY, '#ffd166', 145, 7);
+
+    const exprType = state.evictCount % 4;
+    state.effects.push({
+      type: 'flyingBadge',
+      speciesIdx: chosenSpecies,
+      expr: exprType,
+      sx: clamp(evictX, 90, W - 90),
+      sy: clamp(evictY, TOP_BAR_H + 80, H - 80),
+      t: 0,
+      dur: 0.88
+    });
+
+    ensureAnimals();
+  }
+
+  // =========================================================
+  // ポインター入力
+  // =========================================================
+  function getCanvasPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - rect.left) * (W / rect.width),
+      y: (e.clientY - rect.top) * (H / rect.height)
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+    // 触れた瞬間に左下の小さなタイトルタグは即座に消える
+    state.cornerTagTimer = 0;
+
+    const pos = getCanvasPos(e);
+
+    if (pos.y <= TOP_BAR_H) {
+      if (dist(pos.x, pos.y, state.soundBtn.x, state.soundBtn.y) <= state.soundBtn.r + 10) {
+        Sound.muted = !Sound.muted;
+        if (!Sound.muted) Sound.tap();
+        return;
+      }
+      const sb = state.stageBtn;
+      if (pos.x >= sb.x - sb.w * 0.5 && pos.x <= sb.x + sb.w * 0.5) {
+        state.stageIndex = (state.stageIndex + 1) % STAGES.length;
+        state.nextStageIndex = (state.stageIndex + 1) % STAGES.length;
+        state.stageTimer = 0;
+        state.stageBlend = 0;
+        Sound.stageChange();
+        addBurstStars(sb.x, sb.y + 12, 8);
+        return;
+      }
+      for (const b of state.smugBadges) {
+        if (b.drawX && dist(pos.x, pos.y, b.drawX, b.drawY) < 24) {
+          b.bounce = 1;
+          Sound.badgePop(b.speciesIdx);
+          addBurstStars(b.drawX, b.drawY, 5);
+          return;
+        }
+      }
+      return;
+    }
+
+    applyInstantTapAction(pos.x, pos.y);
+
+    if (!state.finger.active) {
+      const fg = state.finger;
+      fg.active = true;
+      fg.pointerId = e.pointerId;
+      fg.rawX = pos.x;
+      fg.rawY = pos.y;
+      fg.x = pos.x;
+      fg.y = pos.y;
+      fg.vx = 0;
+      fg.vy = 0;
+      fg.pushX = 0;
+      fg.pushY = 0;
+      fg.pushStress = 0;
+      fg.touchTime = 0;
+      fg.grabbedMarbles = [];
+
+      grabNearbyMarbles(fg);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('pointermove', (e) => {
+    e.preventDefault();
+    const fg = state.finger;
+    if (!fg.active || fg.pointerId !== e.pointerId) return;
+    const pos = getCanvasPos(e);
+    const desk = getDeskBounds();
+    fg.rawX = clamp(pos.x, desk.left - 8, desk.right + 8);
+    fg.rawY = clamp(pos.y, desk.top - 8, desk.bottom + 8);
+  }, { passive: false });
+
+  function releaseFinger(e) {
+    const fg = state.finger;
+    if (!fg.active || (e && fg.pointerId !== e.pointerId)) return;
+
+    for (const m of fg.grabbedMarbles) {
+      m.grabbed = false;
+      m.vx = clamp(fg.vx * 0.45, -260, 260);
+      m.vy = clamp(fg.vy * 0.45, -260, 260);
+    }
+    fg.grabbedMarbles = [];
+    fg.active = false;
+    fg.pointerId = null;
+    fg.pushX = 0;
+    fg.pushY = 0;
+    fg.pushStress = 0;
+
+    // 指を離せば動物たちは散っていく
+    for (const a of state.animals) {
+      a.excitedTimer = 0;
+      a.pushingContact = 0;
+      a.pounceCharge = 0;
+      a.scatterTimer = rand(0.85, 1.55);
+      const awayAng = Math.atan2(a.y - fg.y, a.x - fg.x) + rand(-0.55, 0.55);
+      a.wanderAngle = awayAng;
+      a.vx = Math.cos(awayAng) * 125;
+      a.vy = Math.sin(awayAng) * 125;
+    }
+  }
+
+  canvas.addEventListener('pointerup', releaseFinger, { passive: false });
+  canvas.addEventListener('pointercancel', releaseFinger, { passive: false });
+
+  function grabNearbyMarbles(fg) {
+    if (fg.grabbedMarbles.length >= 3) return;
+    for (const m of state.marbles) {
+      if (m.grabbed) continue;
+      if (dist(fg.x, fg.y, m.x, m.y) < 60) {
+        m.grabbed = true;
+        fg.grabbedMarbles.push(m);
+        if (fg.grabbedMarbles.length >= 3) break;
+      }
+    }
+  }
+
+  // =========================================================
+  // メイン更新ループ
+  // =========================================================
+  function update(dt) {
+    state.time += dt;
+    if (state.cornerTagTimer > 0) state.cornerTagTimer = Math.max(0, state.cornerTagTimer - dt);
+
+    // 速やかな時間帯変化（約11.5秒＋アクション加速で朝→昼の庭→夕方の海辺→夜の星空へ鮮やかに展開！）
+    state.stageTimer += dt;
+    const transitionWindow = 2.6;
+    const transitionStart = STAGE_DURATION - transitionWindow;
+    if (state.stageTimer >= transitionStart) {
+      state.stageBlend = clamp((state.stageTimer - transitionStart) / transitionWindow, 0, 1);
+    } else {
+      state.stageBlend = 0;
+    }
+    if (state.stageTimer >= STAGE_DURATION) {
+      state.stageTimer = 0;
+      state.stageIndex = (state.stageIndex + 1) % STAGES.length;
+      state.nextStageIndex = (state.stageIndex + 1) % STAGES.length;
+      state.stageBlend = 0;
+      Sound.stageChange();
+    }
+
+    ensureMarbleCount();
+    ensureAnimals();
+
+    updateFinger(dt);
+    updateAnimals(dt);
+    updateMarbles(dt);
+    updatePropsAndEffects(dt);
+  }
+
+  function updateFinger(dt) {
+    const fg = state.finger;
+    const desk = getDeskBounds();
+
+    if (fg.evictedPop) {
+      const p = fg.evictedPop;
+      p.t += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 680 * dt;
+      p.rot += p.vrot * dt;
+      if (p.t >= p.dur) fg.evictedPop = null;
+    }
+
+    if (!fg.active) return;
+
+    fg.touchTime += dt;
+    fg.pushStress = Math.max(0, fg.pushStress - dt * 1.7);
+
+    const recoverRate = fg.pushStress > 0.2 ? 0.45 : 2.1;
+    fg.pushX *= Math.max(0, 1 - recoverRate * dt);
+    fg.pushY *= Math.max(0, 1 - recoverRate * dt);
+
+    const prevX = fg.x;
+    const prevY = fg.y;
+
+    const targetX = fg.rawX + fg.pushX;
+    const targetY = fg.rawY + fg.pushY;
+
+    fg.x = lerp(fg.x, targetX, Math.min(1, dt * 18));
+    fg.y = lerp(fg.y, targetY, Math.min(1, dt * 18));
+
+    fg.vx = (fg.x - prevX) / Math.max(0.001, dt);
+    fg.vy = (fg.y - prevY) / Math.max(0.001, dt);
+
+    grabNearbyMarbles(fg);
+
+    for (let i = 0; i < fg.grabbedMarbles.length; i++) {
+      const m = fg.grabbedMarbles[i];
+      const offsetAng = state.time * 4 + (i * Math.PI * 2) / Math.max(1, fg.grabbedMarbles.length);
+      const offsetR = fg.grabbedMarbles.length === 1 ? 0 : 18;
+      const gx = fg.x + Math.cos(offsetAng) * offsetR;
+      const gy = fg.y + Math.sin(offsetAng) * offsetR;
+      m.vx = (gx - m.x) * 16;
+      m.vy = (gy - m.y) * 16;
+    }
+
+    // 立体机の天板の端まで押し出されたら追い出し成立！
+    const EDGE_PAD = 18;
+    const pushedDist = Math.hypot(fg.pushX, fg.pushY);
+    if (
+      pushedDist > 26 &&
+      (fg.x <= desk.left + EDGE_PAD ||
+       fg.x >= desk.right - EDGE_PAD ||
+       fg.y <= desk.top + EDGE_PAD ||
+       fg.y >= desk.bottom - EDGE_PAD)
+    ) {
+      let leader = null;
+      let minD = Infinity;
+      for (const a of state.animals) {
+        const d = dist(a.x, a.y, fg.x, fg.y);
+        if (d < minD) {
+          minD = d;
+          leader = a;
+        }
+      }
+      evictFinger(leader);
+    }
+  }
+
+  function getNearestEdgePushVector(fx, fy) {
+    const desk = getDeskBounds();
+    const dLeft = fx - desk.left;
+    const dRight = desk.right - fx;
+    const dTop = fy - desk.top;
+    const dBottom = desk.bottom - fy;
+    const minD = Math.min(dLeft, dRight, dTop, dBottom);
+
+    if (minD === dLeft) return { x: -1, y: 0 };
+    if (minD === dRight) return { x: 1, y: 0 };
+    if (minD === dTop) return { x: 0, y: -1 };
+    return { x: 0, y: 1 };
+  }
+
+  function updateAnimals(dt) {
+    const desk = getDeskBounds();
+    const fg = state.finger;
+
+    const speedAccumMult = 1 + Math.min(0.75, state.evictCount * 0.07);
+    const pushAccumMult = 1 + Math.min(0.9, state.evictCount * 0.08);
+
+    for (let idx = 0; idx < state.animals.length; idx++) {
+      const a = state.animals[idx];
+      const sp = SPECIES[a.speciesIdx];
+
+      a.animPhase += dt * (fg.active ? 12.5 : 5.5);
+      if (a.chainCooldown > 0) a.chainCooldown -= dt;
+      if (a.excitedTimer > 0) a.excitedTimer -= dt;
+      if (a.scatterTimer > 0) a.scatterTimer -= dt;
+      if (a.celebrateTimer > 0) a.celebrateTimer -= dt;
+      a.pushingContact = Math.max(0, a.pushingContact - dt * 3.5);
+
+      if (a.jumpZ > 0 || a.jumpVZ !== 0) {
+        a.jumpZ += a.jumpVZ * dt;
+        a.jumpVZ -= 380 * dt;
+        if (a.jumpZ <= 0) {
+          a.jumpZ = 0;
+          a.jumpVZ = 0;
+        }
+      }
+
+      if (a.celebrateTimer > 0) {
+        a.vx *= 0.88;
+        a.vy *= 0.88;
+        if (a.jumpZ === 0 && Math.random() < dt * 7.5) {
+          a.jumpVZ = 135;
+        }
+      } else if (a.scatterTimer > 0) {
+        const spd = sp.speed * 0.85;
+        a.vx = lerp(a.vx, Math.cos(a.wanderAngle) * spd, dt * 4);
+        a.vy = lerp(a.vy, Math.sin(a.wanderAngle) * spd, dt * 4);
+      } else if (fg.active) {
+        a.sleepTimer = 0;
+        const isExcited = a.excitedTimer > 0;
+        const curSpeed = sp.speed * speedAccumMult * (isExcited ? 1.52 : 1.08);
+
+        let aimX = fg.x;
+        let aimY = fg.y;
+        const dToFinger = dist(a.x, a.y, fg.x, fg.y);
+        const edgeVec = getNearestEdgePushVector(fg.x, fg.y);
+
+        if (sp.id === 'crow') {
+          const leadTime = dToFinger > 95 ? 0.34 : 0.06;
+          aimX = clamp(fg.x + fg.vx * leadTime + a.flankSign * 24, desk.left + 20, desk.right - 20);
+          aimY = clamp(fg.y + fg.vy * leadTime, desk.top + 20, desk.bottom - 20);
+        } else if (sp.id === 'crab') {
+          if (dToFinger > 75) {
+            aimX = fg.x - edgeVec.x * 44 + edgeVec.y * a.flankSign * 46;
+            aimY = fg.y - edgeVec.y * 44 - edgeVec.x * a.flankSign * 46;
+          }
+        } else if (sp.id === 'cat') {
+          if (dToFinger < 165 && dToFinger > 65 && a.pounceCharge >= 0 && a.pounceCharge < 0.22) {
+            a.pounceCharge += dt;
+            a.vx *= 0.78;
+            a.vy *= 0.78;
+          } else if (a.pounceCharge >= 0.22) {
+            const pAng = Math.atan2(fg.y - a.y, fg.x - a.x);
+            a.vx = Math.cos(pAng) * curSpeed * 2.25;
+            a.vy = Math.sin(pAng) * curSpeed * 2.25;
+            a.pounceCharge = -1.0;
+          } else if (a.pounceCharge < 0) {
+            a.pounceCharge = Math.min(0, a.pounceCharge + dt);
+          }
+        } else if (sp.id === 'frog') {
+          if (a.jumpZ === 0 && dToFinger < 280 && Math.random() < dt * 2.6) {
+            a.jumpVZ = 175;
+            const leadX = fg.x + fg.vx * 0.24;
+            const leadY = fg.y + fg.vy * 0.24;
+            const jAng = Math.atan2(leadY - a.y, leadX - a.x);
+            a.vx = Math.cos(jAng) * curSpeed * 1.9;
+            a.vy = Math.sin(jAng) * curSpeed * 1.9;
+          }
+        } else {
+          if (dToFinger > 82) {
+            const surroundAng = (idx * 2.39996) + state.time * 0.7;
+            aimX = fg.x + Math.cos(surroundAng) * 36;
+            aimY = fg.y + Math.sin(surroundAng) * 36;
+          }
+        }
+
+        if (!(sp.id === 'cat' && a.pounceCharge > 0 && a.pounceCharge < 0.22)) {
+          const ang = Math.atan2(aimY - a.y, aimX - a.x);
+          const turnRate = (sp.id === 'hedgehog' || sp.id === 'crow') ? 8.2 : 6.4;
+          a.vx = lerp(a.vx, Math.cos(ang) * curSpeed, Math.min(1, dt * turnRate));
+          a.vy = lerp(a.vy, Math.sin(ang) * curSpeed, Math.min(1, dt * turnRate));
+        }
+
+        // 指先に密着して前足・ハサミ・体全体でグイグイ押し返す！
+        const hitDist = sp.radius + 28;
+        if (dToFinger < hitDist) {
+          a.pushingContact = 1;
+          a.facing = Math.atan2(fg.y - a.y, fg.x - a.x); // 必ず指の方へ体を向けて踏ん張り押す！
+
+          triggerChainExcitement(a);
+          Sound.pushBump();
+
+          const bodyAng = Math.atan2(fg.y - a.y, fg.x - a.x);
+          const bodyX = Math.cos(bodyAng);
+          const bodyY = Math.sin(bodyAng);
+
+          let pushDirX = bodyX * 0.45 + edgeVec.x * 0.55;
+          let pushDirY = bodyY * 0.45 + edgeVec.y * 0.55;
+          const len = Math.hypot(pushDirX, pushDirY) || 1;
+          pushDirX /= len;
+          pushDirY /= len;
+
+          const force = sp.pushForce * pushAccumMult * (isExcited ? 1.38 : 1.0);
+          fg.pushX += pushDirX * force * dt;
+          fg.pushY += pushDirY * force * dt;
+          fg.pushStress = Math.min(1.5, fg.pushStress + dt * 3.8);
+
+          // 指のすぐ外周にビタッと張り付いてスクラムを組む！
+          const scrumDist = hitDist - 6;
+          if (dToFinger < scrumDist) {
+            a.x = fg.x - bodyX * scrumDist;
+            a.y = fg.y - bodyY * scrumDist;
+          }
+
+          // 押し合い接触点にギュギュッ！という衝撃波エフェクト
+          if (Math.random() < dt * 14) {
+            state.effects.push({
+              type: 'pushSpark',
+              x: (a.x + fg.x) * 0.5 + rand(-10, 10),
+              y: (a.y + fg.y) * 0.5 + rand(-10, 10),
+              ang: bodyAng,
+              t: 0,
+              dur: 0.24
+            });
+          }
+        }
+      } else {
+        // 放置中もうろうろ散歩・ビー玉転がし・日向ぼっこ
+        a.wanderTimer -= dt;
+        if (a.sleepTimer > 0) {
+          a.sleepTimer -= dt;
+          a.vx *= 0.9;
+          a.vy *= 0.9;
+        } else {
+          if (a.wanderTimer <= 0) {
+            a.wanderTimer = rand(1.4, 3.4);
+            if (Math.random() < 0.14 && sp.id !== 'crow' && sp.id !== 'ant') {
+              a.sleepTimer = rand(2.0, 3.6);
+            } else {
+              const randomMarble = state.marbles[Math.floor(Math.random() * state.marbles.length)];
+              if (randomMarble && Math.random() < 0.42 && dist(a.x, a.y, randomMarble.x, randomMarble.y) < 200) {
+                a.wanderAngle = Math.atan2(randomMarble.y - a.y, randomMarble.x - a.x);
+              } else {
+                a.wanderAngle += rand(-1.8, 1.8);
+              }
+            }
+          }
+          const idleSpd = sp.speed * 0.36;
+          a.vx = lerp(a.vx, Math.cos(a.wanderAngle) * idleSpd, dt * 2.5);
+          a.vy = lerp(a.vy, Math.sin(a.wanderAngle) * idleSpd, dt * 2.5);
+        }
+      }
+
+      // 動物同士の自然な間隔維持
+      for (let j = idx + 1; j < state.animals.length; j++) {
+        const b = state.animals[j];
+        const minR = (SPECIES[a.speciesIdx].radius + SPECIES[b.speciesIdx].radius) * 0.78;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const d = Math.hypot(dx, dy);
+        if (d > 0.01 && d < minR) {
+          const push = (minR - d) * 0.5;
+          const nx = dx / d;
+          const ny = dy / d;
+          a.x -= nx * push;
+          a.y -= ny * push;
+          b.x += nx * push;
+          b.y += ny * push;
+        }
+      }
+
+      a.x += a.vx * dt;
+      a.y += a.vy * dt;
+      if (a.pushingContact <= 0.1 && Math.hypot(a.vx, a.vy) > 12) {
+        a.facing = Math.atan2(a.vy, a.vx);
+      }
+
+      if (sp.id !== 'crow' && a.jumpZ < 8) {
+        for (const f of state.furnitures) {
+          if (f.type === 'arch') {
+            resolveCircleObstacle(a, sp.radius * 0.75, f.x - f.w * 0.38, f.y, f.pillarR);
+            resolveCircleObstacle(a, sp.radius * 0.75, f.x + f.w * 0.38, f.y, f.pillarR);
+          } else {
+            resolveCircleObstacle(a, sp.radius * 0.75, f.x, f.y, (f.r || 44) * 0.85);
+          }
+        }
+      }
+
+      for (const m of state.marbles) {
+        if (m.grabbed) continue;
+        const d = dist(a.x, a.y, m.x, m.y);
+        const touchR = sp.radius * 0.82 + m.r;
+        if (d < touchR && a.jumpZ < 8) {
+          const ang = Math.atan2(m.y - a.y, m.x - a.x);
+          m.vx += Math.cos(ang) * 70;
+          m.vy += Math.sin(ang) * 70;
+        }
+      }
+
+      const pad = sp.radius * 0.85;
+      if (a.x < desk.left + pad) { a.x = desk.left + pad; a.vx = Math.abs(a.vx); a.wanderAngle = 0; }
+      if (a.x > desk.right - pad) { a.x = desk.right - pad; a.vx = -Math.abs(a.vx); a.wanderAngle = Math.PI; }
+      if (a.y < desk.top + pad) { a.y = desk.top + pad; a.vy = Math.abs(a.vy); a.wanderAngle = Math.PI * 0.5; }
+      if (a.y > desk.bottom - pad) { a.y = desk.bottom - pad; a.vy = -Math.abs(a.vy); a.wanderAngle = -Math.PI * 0.5; }
+
+      // アリの行列の後ろ3匹（頭・胸・腹のある全身アリが列を作って追従）
+      if (sp.id === 'ant' && a.trail.length > 0) {
+        let leadX = a.x;
+        let leadY = a.y;
+        for (let k = 0; k < a.trail.length; k++) {
+          const seg = a.trail[k];
+          const dx = leadX - seg.x;
+          const dy = leadY - seg.y;
+          const d = Math.hypot(dx, dy);
+          const spacing = 21;
+          if (d > 0.5) {
+            seg.facing = Math.atan2(dy, dx);
+          }
+          if (d > spacing) {
+            seg.x = leadX - (dx / d) * spacing;
+            seg.y = leadY - (dy / d) * spacing;
+          }
+          leadX = seg.x;
+          leadY = seg.y;
+        }
+      }
+    }
+  }
+
+  function resolveCircleObstacle(obj, objR, ox, oy, obsR) {
+    const dx = obj.x - ox;
+    const dy = obj.y - oy;
+    const d = Math.hypot(dx, dy);
+    const minD = objR + obsR;
+    if (d > 0.01 && d < minD) {
+      const nx = dx / d;
+      const ny = dy / d;
+      obj.x = ox + nx * minD;
+      obj.y = oy + ny * minD;
+      const dot = obj.vx * nx + obj.vy * ny;
+      if (dot < 0) {
+        obj.vx -= 1.5 * dot * nx;
+        obj.vy -= 1.5 * dot * ny;
+      }
+    }
+  }
+
+  // =========================================================
+  // ビー玉の物理＆ゴール箱への収集
+  // =========================================================
+  function updateMarbles(dt) {
+    const desk = getDeskBounds();
+    const goalBoxes = state.furnitures.filter(f => f.type === 'goalBox' || f.type === 'goalTray');
+
+    const breezeX = Math.sin(state.time * 0.6) * 8.5;
+    const breezeY = Math.cos(state.time * 0.45) * 7.5;
+
+    for (let i = state.marbles.length - 1; i >= 0; i--) {
+      const m = state.marbles[i];
+
+      if (m.hopZ > 0 || m.hopVZ !== 0) {
+        m.hopZ += m.hopVZ * dt;
+        m.hopVZ -= 300 * dt;
+        if (m.hopZ <= 0) {
+          m.hopZ = 0;
+          m.hopVZ = 0;
+        }
+      }
+
+      if (!m.grabbed) {
+        m.vx += breezeX * dt;
+        m.vy += breezeY * dt;
+
+        for (const g of goalBoxes) {
+          const gd = dist(m.x, m.y, g.x, g.y);
+          if (gd < g.r + 36) {
+            const pullAng = Math.atan2(g.y - m.y, g.x - m.x);
+            m.vx += Math.cos(pullAng) * 540 * dt;
+            m.vy += Math.sin(pullAng) * 540 * dt;
+          }
+        }
+
+        const damp = Math.pow(0.28, dt);
+        m.vx *= damp;
+        m.vy *= damp;
+      }
+
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      m.rot += (m.vx * 0.025) * dt;
+      m.sparklePhase += dt * 3.6;
+
+      for (const d of state.decorations) {
+        if (dist(m.x, m.y, d.x, d.y) < m.r + 18 && Math.hypot(m.vx, m.vy) > 35) {
+          d.wiggle = Math.max(d.wiggle, 0.75);
+        }
+      }
+
+      let collected = false;
+      for (const g of goalBoxes) {
+        if (dist(m.x, m.y, g.x, g.y) < g.r - 6) {
+          collectMarbleIntoBox(m, g, i);
+          collected = true;
+          break;
+        }
+      }
+      if (collected) continue;
+
+      if (!m.grabbed) {
+        for (const f of state.furnitures) {
+          if (f.type === 'goalBox' || f.type === 'goalTray') continue;
+          if (f.type === 'arch') {
+            resolveCircleObstacle(m, m.r, f.x - f.w * 0.38, f.y, f.pillarR);
+            resolveCircleObstacle(m, m.r, f.x + f.w * 0.38, f.y, f.pillarR);
+          } else {
+            resolveCircleObstacle(m, m.r, f.x, f.y, (f.r || 42) * 0.88);
+          }
+        }
+      }
+
+      const rim = m.r + 10;
+      if (m.x < desk.left + rim) { m.x = desk.left + rim; m.vx = Math.abs(m.vx) * 0.75; }
+      if (m.x > desk.right - rim) { m.x = desk.right - rim; m.vx = -Math.abs(m.vx) * 0.75; }
+      if (m.y < desk.top + rim) { m.y = desk.top + rim; m.vy = Math.abs(m.vy) * 0.75; }
+      if (m.y > desk.bottom - rim) { m.y = desk.bottom - rim; m.vy = -Math.abs(m.vy) * 0.75; }
+    }
+
+    for (let i = 0; i < state.marbles.length; i++) {
+      const a = state.marbles[i];
+      for (let j = i + 1; j < state.marbles.length; j++) {
+        const b = state.marbles[j];
+        if (a.grabbed && b.grabbed) continue;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const d = Math.hypot(dx, dy);
+        const minD = a.r + b.r;
+        if (d > 0.01 && d < minD) {
+          const nx = dx / d;
+          const ny = dy / d;
+          const overlap = (minD - d) * 0.5;
+          if (!a.grabbed) { a.x -= nx * overlap; a.y -= ny * overlap; }
+          if (!b.grabbed) { b.x += nx * overlap; b.y += ny * overlap; }
+
+          const rvx = b.vx - a.vx;
+          const rvy = b.vy - a.vy;
+          const velAlongNormal = rvx * nx + rvy * ny;
+          if (velAlongNormal < 0) {
+            const imp = -0.82 * velAlongNormal;
+            if (!a.grabbed) { a.vx -= imp * nx; a.vy -= imp * ny; }
+            if (!b.grabbed) { b.vx += imp * nx; b.vy += imp * ny; }
+            if (Math.abs(velAlongNormal) > 45) {
+              Sound.clink(Math.abs(velAlongNormal) / 140);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function collectMarbleIntoBox(m, box, indexInArray) {
+    const fg = state.finger;
+    const gIdx = fg.grabbedMarbles.indexOf(m);
+    if (gIdx !== -1) fg.grabbedMarbles.splice(gIdx, 1);
+
+    state.marbles.splice(indexInArray, 1);
+
+    const gain = m.isRainbow ? 3 : 1;
+    state.collectedCount += gain;
+    for (let k = 0; k < gain; k++) {
+      state.collectedHistory.push(m.paletteIdx);
+    }
+
+    // ビー玉を集めるたびにも時間帯が少しずつ前へ進み、短い遊びで景色がどんどん変わる！
+    advanceStageProgress(m.isRainbow ? 2.2 : 0.9);
+
+    if (box.storedMarbles.length >= 34) box.storedMarbles.shift();
+    box.storedMarbles.push({
+      paletteIdx: m.paletteIdx,
+      isRainbow: m.isRainbow,
+      ox: rand(-box.w * 0.28, box.w * 0.28),
+      oy: rand(-box.h * 0.2, box.h * 0.22)
+    });
+
+    box.pulse = 1;
+    Sound.collect(state.collectedCount);
+    addBurstStars(box.x, box.y, m.isRainbow ? 16 : 9);
+    addRipple(box.x, box.y, '#fde047', 90, 5);
+  }
+
+  function updatePropsAndEffects(dt) {
+    for (const f of state.furnitures) {
+      if (f.pulse > 0) f.pulse = Math.max(0, f.pulse - dt * 3.2);
+      if (f.spoutPop > 0) f.spoutPop = Math.max(0, f.spoutPop - dt * 3.0);
+    }
+    for (const d of state.decorations) {
+      if (d.wiggle > 0) d.wiggle = Math.max(0, d.wiggle - dt * 2.6);
+    }
+    for (const b of state.smugBadges) {
+      if (b.bounce > 0) b.bounce = Math.max(0, b.bounce - dt * 3.2);
+    }
+
+    for (let i = state.chainLinks.length - 1; i >= 0; i--) {
+      state.chainLinks[i].t += dt;
+      if (state.chainLinks[i].t >= state.chainLinks[i].dur) {
+        state.chainLinks.splice(i, 1);
+      }
+    }
+
+    for (const p of state.ambientParts) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.phase += dt * 2.4;
+      p.rot += dt * 1.2;
+      if (p.x < -20) p.x = W + 20;
+      if (p.x > W + 20) p.x = -20;
+      if (p.y < TOP_BAR_H - 10) p.y = H + 15;
+      if (p.y > H + 20) p.y = TOP_BAR_H;
+    }
+
+    for (let i = state.effects.length - 1; i >= 0; i--) {
+      const ef = state.effects[i];
+      ef.t += dt;
+
+      if (ef.type === 'star') {
+        ef.x += ef.vx * dt;
+        ef.y += ef.vy * dt;
+      } else if (ef.type === 'flyingBadge') {
+        if (ef.t >= ef.dur) {
+          state.smugBadges.push({
+            speciesIdx: ef.speciesIdx,
+            expr: ef.expr,
+            bounce: 1,
+            drawX: 0,
+            drawY: 0
+          });
+          Sound.badgePop(ef.speciesIdx);
+          state.effects.splice(i, 1);
+          continue;
+        }
+      }
+
+      if (ef.t >= ef.dur) {
+        state.effects.splice(i, 1);
+      }
+    }
+  }
+
+  // =========================================================
+  // 描画システム（立体的な机・時間帯の窓辺風景・全身の動物たち・スリム高密度バー）
+  // =========================================================
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+
+    const curStage = STAGES[state.stageIndex];
+    const nxtStage = STAGES[state.nextStageIndex];
+    const bt = state.stageBlend;
+
+    // 1. 奥の風景（朝の窓辺→昼の庭の芝生→夕方の海辺の波→夜の満天の星空）＋立体的な厚みのある机
+    draw3DSceneAndDesk(curStage, nxtStage, bt);
+
+    // 2. 机の上の立体的な飾り小物 20個
+    for (const d of state.decorations) {
+      draw3DDecoration(d);
+    }
+
+    // 3. 立体的な箱や家具 9個（側面・落ち影・奥行きつき）
+    for (const f of state.furnitures) {
+      if (f.type !== 'arch') {
+        draw3DFurniture(f, curStage, nxtStage, bt);
+      } else {
+        draw3DArchPillars(f);
+      }
+    }
+
+    // 4. ドラッグ中の端バンパー警告
+    if (state.finger.active) {
+      drawActiveEdgeGuides();
+    }
+
+    // 5. キラキラのビー玉
+    const isNight = (curStage.id === 'night' && bt < 0.5) || (nxtStage.id === 'night' && bt >= 0.5);
+    for (const m of state.marbles) {
+      drawMarble(m, isNight);
+    }
+
+    // 6. 立体アーチ橋の屋根
+    for (const f of state.furnitures) {
+      if (f.type === 'arch') draw3DArchRoof(f);
+    }
+
+    // 7. 動物同士の連鎖コール波線（近くの動物が一緒に押しに来る繋がりを可視化！）
+    drawChainLinks();
+
+    // 8. 全身・手足つきの大きな動物たち（Y座標順で立体的な前後関係）
+    const sortedAnimals = state.animals.slice().sort((a, b) => a.y - b.y);
+    for (const a of sortedAnimals) {
+      drawFullBodyAnimal(a);
+    }
+
+    // 9. 時間帯の環境パーティクル
+    drawAmbientOverlay(curStage, nxtStage, bt);
+
+    // 10. エフェクト
+    drawEffects();
+
+    // 11. プレイヤーの「ゆび」アバター（動物たちに四方から押される主役）
+    drawFingerAvatar();
+
+    // 12. 欠陥2修正：細く引き締まった上部バーに大きなビー玉＆大きなドヤ顔がぎっしり溜まる棚
+    drawSlimCollectionBar();
+
+    // 13. 欠陥1修正：左下の端に小さく控えめに添えられ、開始後すぐ消えるタイトルタグ
+    if (state.cornerTagTimer > 0) {
+      drawSmallCornerTitle();
+    }
+  }
+
+  // =========================================================
+  // 欠陥3＆追加層修正：罫線紙ではない立体天板の机＋4段階の背景風景
+  // =========================================================
+  function draw3DSceneAndDesk(s1, s2, t) {
+    const desk = getDeskBounds();
+
+    // (A) 机の奥・周囲に広がる時間帯の景色（朝の窓と空→昼の緑の庭→夕方の輝く海辺→夜の星空）
+    const skyTop = lerpColor(s1.skyTop, s2.skyTop, t);
+    const skyBot = lerpColor(s1.skyBot, s2.skyBot, t);
+    const skyGrad = ctx.createLinearGradient(0, TOP_BAR_H, 0, H);
+    skyGrad.addColorStop(0, skyTop);
+    skyGrad.addColorStop(1, skyBot);
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, TOP_BAR_H, W, H - TOP_BAR_H);
+
+    const mornA = s1.id === 'morning' ? (1 - t) : (s2.id === 'morning' ? t : 0);
+    const noonA = s1.id === 'noon' ? (1 - t) : (s2.id === 'noon' ? t : 0);
+    const eveA  = s1.id === 'evening' ? (1 - t) : (s2.id === 'evening' ? t : 0);
+    const nighA = s1.id === 'night' ? (1 - t) : (s2.id === 'night' ? t : 0);
+
+    // 朝の窓辺の雲と朝日
+    if (mornA > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = mornA;
+      ctx.fillStyle = '#fff3b0';
+      ctx.beginPath();
+      ctx.arc(W * 0.16, TOP_BAR_H + 22, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      for (let c = 0; c < 4; c++) {
+        const cx = ((W * 0.25 * c + state.time * 14) % (W + 120)) - 60;
+        ctx.beginPath();
+        ctx.arc(cx, TOP_BAR_H + 24, 16, 0, Math.PI * 2);
+        ctx.arc(cx + 18, TOP_BAR_H + 20, 20, 0, Math.PI * 2);
+        ctx.arc(cx + 36, TOP_BAR_H + 25, 15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 昼の庭の茂みと花々
+    if (noonA > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = noonA;
+      for (let b = 0; b < 14; b++) {
+        const bx = (W / 13) * b;
+        const sway = Math.sin(state.time * 2 + b) * 4;
+        ctx.fillStyle = b % 2 === 0 ? '#52b788' : '#74c69d';
+        ctx.beginPath();
+        ctx.arc(bx + sway, desk.top - 2, 26, Math.PI, 0);
+        ctx.fill();
+        if (b % 3 === 0) {
+          ctx.fillStyle = '#ff758f';
+          ctx.beginPath();
+          ctx.arc(bx + sway, desk.top - 14, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 夕方の海辺の水平線・夕日・打ち寄せる白い波
+    if (eveA > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = eveA;
+      ctx.fillStyle = '#ffbe0b';
+      ctx.beginPath();
+      ctx.arc(W * 0.78, desk.top - 4, 34, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = '#0096c7';
+      ctx.fillRect(0, desk.top - 16, W, 20);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let x = 0; x <= W; x += 24) {
+        const wy = desk.top - 8 + Math.sin(x * 0.04 + state.time * 3.5) * 3.5;
+        if (x === 0) ctx.moveTo(x, wy);
+        else ctx.lineTo(x, wy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 夜の満天の星空と三日月
+    if (nighA > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = nighA;
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(W * 0.85, TOP_BAR_H + 22, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = skyTop;
+      ctx.beginPath();
+      ctx.arc(W * 0.85 + 6, TOP_BAR_H + 18, 14, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      for (let s = 0; s < 22; s++) {
+        const sx = (s * 97) % W;
+        const sy = TOP_BAR_H + 6 + ((s * 43) % 34);
+        const r = 1.5 + Math.sin(state.time * 4 + s) * 1.1;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.5, r), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // (B) 立体的な机の本体（手前の厚み側面＋落ち影＋面取りされた天板）
+    const dW = desk.right - desk.left;
+    const dH = desk.bottom - desk.top;
+
+    // 机全体の深い落ち影
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+    roundRect(desk.left + 4, desk.top + 12, dW, dH + desk.thickness, 24);
+    ctx.fill();
+
+    // 机の手前側の立体側面（板の厚み）
+    ctx.fillStyle = lerpColor(s1.deskSide, s2.deskSide, t);
+    roundRect(desk.left, desk.top + 8, dW, dH + desk.thickness - 6, 22);
+    ctx.fill();
+
+    // 机の天板サーフェス
+    const deskTopCol = lerpColor(s1.deskTop, s2.deskTop, t);
+    const deskBotCol = lerpColor(s1.deskBot, s2.deskBot, t);
+    const surfaceGrad = ctx.createLinearGradient(0, desk.top, 0, desk.bottom);
+    surfaceGrad.addColorStop(0, deskTopCol);
+    surfaceGrad.addColorStop(1, deskBotCol);
+    ctx.fillStyle = surfaceGrad;
+    roundRect(desk.left, desk.top, dW, dH, 20);
+    ctx.fill();
+
+    // 天板をクリップして自然な木目節・ランチョンマット・光沢を描画（罫線紙のような横直線は廃止！）
+    ctx.save();
+    roundRect(desk.left, desk.top, dW, dH, 20);
+    ctx.clip();
+
+    // やわらかな木目の楕円グレイン（立体的な木の質感）
+    ctx.strokeStyle = t < 0.5 ? s1.grainCol : s2.grainCol;
+    ctx.lineWidth = 2.2;
+    const knots = [
+      { x: desk.left + dW * 0.22, y: desk.top + dH * 0.32, rx: 140, ry: 36 },
+      { x: desk.left + dW * 0.72, y: desk.top + dH * 0.26, rx: 165, ry: 42 },
+      { x: desk.left + dW * 0.48, y: desk.top + dH * 0.76, rx: 190, ry: 46 }
+    ];
+    for (const k of knots) {
+      for (let ring = 1; ring <= 3; ring++) {
+        ctx.beginPath();
+        ctx.ellipse(k.x, k.y, k.rx * ring * 0.42, k.ry * ring * 0.42, 0.06, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+
+    // 机の上に敷かれた布のランチョンマット（縫い目ステッチ＆立体影つきで空間の奥行きを作る）
+    const matX = desk.left + dW * 0.17;
+    const matY = desk.top + dH * 0.18;
+    const matW = dW * 0.46;
+    const matH = dH * 0.64;
+
+    ctx.fillStyle = 'rgba(0,0,0,0.08)';
+    roundRect(matX + 4, matY + 5, matW, matH, 18);
+    ctx.fill();
+
+    ctx.fillStyle = lerpColor(s1.matMain, s2.matMain, t);
+    roundRect(matX, matY, matW, matH, 18);
+    ctx.fill();
+
+    // マットの織り模様ストライプ
+    ctx.save();
+    roundRect(matX, matY, matW, matH, 18);
+    ctx.clip();
+    ctx.fillStyle = lerpColor(s1.matStripe, s2.matStripe, t);
+    ctx.globalAlpha = 0.42;
+    for (let sx = matX; sx < matX + matW; sx += 28) {
+      ctx.fillRect(sx, matY, 12, matH);
+    }
+    ctx.restore();
+
+    // マットの白いステッチ縫い目
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([7, 6]);
+    roundRect(matX + 7, matY + 7, matW - 14, matH - 14, 13);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 時間帯ごとの机上の光演出
+    if (mornA > 0.02) {
+      ctx.fillStyle = `rgba(255, 253, 230, ${0.28 * mornA})`;
+      ctx.beginPath();
+      ctx.moveTo(desk.left + dW * 0.08, desk.top);
+      ctx.lineTo(desk.left + dW * 0.36, desk.top);
+      ctx.lineTo(desk.left + dW * 0.58, desk.bottom);
+      ctx.lineTo(desk.left + dW * 0.24, desk.bottom);
+      ctx.closePath();
+      ctx.fill();
+    }
+    if (noonA > 0.02) {
+      ctx.fillStyle = `rgba(255, 255, 210, ${0.22 * noonA})`;
+      for (let i = 0; i < 6; i++) {
+        const lx = desk.left + dW * (0.16 + i * 0.14) + Math.sin(state.time * 1.1 + i) * 18;
+        const ly = desk.top + 110 + (i % 2) * 220;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 48, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (eveA > 0.02) {
+      const sunGrad = ctx.createRadialGradient(W * 0.78, desk.top, 20, W * 0.78, desk.top, 420);
+      sunGrad.addColorStop(0, `rgba(255, 200, 110, ${0.38 * eveA})`);
+      sunGrad.addColorStop(1, 'rgba(255, 160, 90, 0)');
+      ctx.fillStyle = sunGrad;
+      ctx.fillRect(desk.left, desk.top, dW, dH);
+    }
+    if (nighA > 0.02) {
+      ctx.fillStyle = `rgba(235, 245, 255, ${0.5 * nighA})`;
+      const stPts = [
+        [desk.left + dW * 0.72, desk.top + 130],
+        [desk.left + dW * 0.80, desk.top + 175],
+        [desk.left + dW * 0.86, desk.top + 145],
+        [desk.left + dW * 0.76, desk.top + 240]
+      ];
+      for (let i = 0; i < stPts.length; i++) {
+        ctx.beginPath();
+        ctx.arc(stPts[i][0], stPts[i][1], 2.8 + Math.sin(state.time * 3 + i) * 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+
+    // 天板の上縁ハイライト＆外周ベゼル（立体エッジ）
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+    ctx.lineWidth = 3;
+    roundRect(desk.left + 1.5, desk.top + 1.5, dW - 3, dH - 3, 20);
+    ctx.stroke();
+
+    ctx.strokeStyle = lerpColor(s1.deskRim, s2.deskRim, t);
+    ctx.lineWidth = 4;
+    roundRect(desk.left, desk.top, dW, dH, 20);
+    ctx.stroke();
+  }
+
+  // =========================================================
+  // 立体的な机の飾り小物 20個の描画
+  // =========================================================
+  function draw3DDecoration(d) {
+    ctx.save();
+    ctx.translate(d.x, d.y);
+    const wig = d.wiggle > 0 ? Math.sin(state.time * 32) * 0.25 * d.wiggle : 0;
+    ctx.rotate(d.angle + wig);
+    ctx.scale(d.scale, d.scale);
+
+    // 立体落ち影
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.18)';
+    ctx.beginPath();
+    ctx.ellipse(3, 5, 15, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (d.kind.startsWith('crayon')) {
+      const cmap = {
+        crayonRed: ['#ff595e', '#b82327'],
+        crayonBlue: ['#1982c4', '#0d4f78'],
+        crayonYellow: ['#ffca3a', '#c49208'],
+        crayonGreen: ['#8ac926', '#56820e']
+      };
+      const [mainC, darkC] = cmap[d.kind] || ['#ff595e', '#b82327'];
+      // 円柱の厚み下部
+      ctx.fillStyle = darkC;
+      roundRect(-18, -3, 28, 12, 4);
+      ctx.fill();
+      // 円柱の上面
+      ctx.fillStyle = mainC;
+      roundRect(-18, -6, 28, 11, 4);
+      ctx.fill();
+      // 芯の先端コーン
+      ctx.beginPath();
+      ctx.moveTo(10, -6);
+      ctx.lineTo(21, -0.5);
+      ctx.lineTo(10, 5);
+      ctx.closePath();
+      ctx.fill();
+      // 巻紙ラベル＋ハイライト
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(-12, -6, 16, 11);
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillRect(-16, -5, 24, 3);
+    } else if (d.kind === 'eraserBlock') {
+      // 立体ケース入り消しゴム
+      ctx.fillStyle = '#1d3557';
+      roundRect(-15, -6, 30, 18, 4);
+      ctx.fill();
+      ctx.fillStyle = '#f8f9fa';
+      roundRect(-15, -10, 30, 16, 4);
+      ctx.fill();
+      ctx.fillStyle = '#457b9d';
+      roundRect(-8, -10, 23, 16, 3);
+      ctx.fill();
+      ctx.fillStyle = '#a8dadc';
+      ctx.fillRect(-8, -10, 23, 5);
+    } else if (d.kind.startsWith('woodCube')) {
+      // 立体積み木キューブ
+      const isPink = d.kind === 'woodCube1';
+      ctx.fillStyle = isPink ? '#c9184a' : '#0077b6';
+      roundRect(-13, -7, 26, 22, 5);
+      ctx.fill();
+      ctx.fillStyle = isPink ? '#ff758f' : '#48cae4';
+      roundRect(-13, -13, 26, 20, 5);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      drawStarPath(0, -3, 4, 6, 3);
+      ctx.fill();
+    } else if (d.kind.startsWith('flower')) {
+      const fmap = { flowerPink: '#ff85a1', flowerWhite: '#ffffff', flowerYellow: '#fde047' };
+      ctx.fillStyle = fmap[d.kind] || '#ff85a1';
+      for (let p = 0; p < 5; p++) {
+        const a = (Math.PI * 2 * p) / 5;
+        ctx.beginPath();
+        ctx.arc(Math.cos(a) * 8, Math.sin(a) * 8, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(0, 0, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (d.kind.startsWith('leaf')) {
+      ctx.fillStyle = '#2d6a4f';
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 15, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#52b788';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 15, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#d8f3dc';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-11, 0); ctx.lineTo(11, 0);
+      ctx.stroke();
+    } else if (d.kind.startsWith('shell')) {
+      ctx.fillStyle = '#d97706';
+      ctx.beginPath();
+      ctx.arc(0, 4, 12.5, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = d.kind === 'shellPink' ? '#fbcfe8' : '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(0, 2, 12.5, Math.PI, 0);
+      ctx.lineTo(7, 10);
+      ctx.lineTo(-7, 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.2;
+      for (let k = -1; k <= 1; k++) {
+        ctx.beginPath();
+        ctx.moveTo(0, 9); ctx.lineTo(k * 6.5, -5);
+        ctx.stroke();
+      }
+    } else if (d.kind.startsWith('starfish')) {
+      ctx.fillStyle = '#9a3412';
+      drawStarPath(1, 3, 5, 14.5, 6.5);
+      ctx.fill();
+      ctx.fillStyle = d.kind === 'starfishOrange' ? '#fb923c' : '#f43f5e';
+      drawStarPath(0, 0, 5, 14.5, 6.5);
+      ctx.fill();
+      ctx.fillStyle = '#fff1f2';
+      ctx.beginPath();
+      ctx.arc(0, 0, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 厚みのあるおはじきボタン
+      ctx.fillStyle = '#5b21b6';
+      ctx.beginPath();
+      ctx.arc(0, 3, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = d.kind === 'buttonStar' ? '#fde047' : '#a78bfa';
+      ctx.beginPath();
+      ctx.arc(0, 0, 11, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 立体的な箱や家具 9個の描画（側面厚み・内部の深さ・ハイライトつき）
+  // =========================================================
+  function draw3DFurniture(f, s1, s2, bt) {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+
+    if (f.type === 'goalBox' || f.type === 'goalTray') {
+      const sc = 1 + (f.pulse || 0) * 0.14;
+      ctx.scale(sc, sc);
+
+      const hw = f.w * 0.5;
+      const hh = f.h * 0.5;
+      const depth = 16;
+
+      // 落ち影
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+      roundRect(-hw + 6, -hh + 12, f.w, f.h + depth * 0.5, 22);
+      ctx.fill();
+
+      // 箱の手前側の立体側面壁
+      ctx.fillStyle = f.sideColor;
+      roundRect(-hw, -hh + depth, f.w, f.h, 20);
+      ctx.fill();
+
+      // 箱の上面金色リム枠
+      ctx.fillStyle = f.rimColor;
+      roundRect(-hw, -hh, f.w, f.h, 20);
+      ctx.fill();
+
+      // 箱の内部の深い底（奥側の内壁を見せて立体感を強調！）
+      ctx.fillStyle = f.wallColor;
+      roundRect(-hw + 9, -hh + 9, f.w - 18, f.h - 18, 14);
+      ctx.fill();
+
+      ctx.fillStyle = f.innerColor;
+      roundRect(-hw + 9, -hh + 19, f.w - 18, f.h - 28, 12);
+      ctx.fill();
+
+      // 箱の中にジャラジャラ溜まったビー玉たち
+      for (const sm of f.storedMarbles) {
+        const pal = MARBLE_PALETTES[sm.paletteIdx % MARBLE_PALETTES.length];
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.beginPath();
+        ctx.arc(sm.ox + 2, sm.oy + 5, 10, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = sm.isRainbow ? '#fde047' : pal.core;
+        ctx.beginPath();
+        ctx.arc(sm.ox, sm.oy + 3, 10, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.beginPath();
+        ctx.arc(sm.ox - 3, sm.oy, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 手前リムの立体エンブレム飾り
+      ctx.fillStyle = '#fde047';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      drawStarPath(0, -hh + 2, 5, 14, 7);
+      ctx.fill();
+      ctx.stroke();
+
+    } else if (f.type === 'dispenser') {
+      const pop = 1 + (f.spoutPop || 0) * 0.12;
+      ctx.scale(pop, pop);
+      // 落ち影
+      ctx.fillStyle = 'rgba(0,0,0,0.24)';
+      roundRect(-46, -34, 98, 92, 18);
+      ctx.fill();
+      // 木箱の立体側面
+      ctx.fillStyle = '#8d5b3c';
+      roundRect(-50, -32, 96, 84, 16);
+      ctx.fill();
+      // 木箱の上面
+      ctx.fillStyle = '#d4a373';
+      roundRect(-50, -46, 96, 80, 16);
+      ctx.fill();
+      // 立体ガラスドーム
+      const domeGrad = ctx.createRadialGradient(-10, -18, 4, -2, -10, 28);
+      domeGrad.addColorStop(0, '#ffffff');
+      domeGrad.addColorStop(0.35, '#bae6fd');
+      domeGrad.addColorStop(1, '#38bdf8');
+      ctx.fillStyle = domeGrad;
+      ctx.beginPath();
+      ctx.arc(-2, -10, 27, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      // ドーム内のビー玉
+      const cols = ['#fb7185', '#fbbf24', '#34d399', '#c084fc'];
+      cols.forEach((c, idx) => {
+        ctx.fillStyle = c;
+        ctx.beginPath();
+        ctx.arc(-10 + (idx % 2) * 16, -15 + Math.floor(idx / 2) * 13, 7, 0, Math.PI * 2);
+        ctx.fill();
+      });
+      // 立体排出口トンネル
+      ctx.fillStyle = '#5c3a21';
+      roundRect(26, 6, 26, 24, 6);
+      ctx.fill();
+      ctx.fillStyle = '#b07d56';
+      roundRect(26, 2, 26, 20, 6);
+      ctx.fill();
+
+    } else if (f.kind === 'penStand') {
+      // 落ち影
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.beginPath();
+      ctx.ellipse(6, 14, 42, 34, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // 円筒の側面胴体
+      ctx.fillStyle = '#b5651d';
+      roundRect(-38, -10, 76, 36, 18);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 14, 38, 0, Math.PI * 2);
+      ctx.fill();
+      // 円筒の上面リム
+      ctx.fillStyle = '#f4a261';
+      ctx.beginPath();
+      ctx.arc(0, -6, 38, 0, Math.PI * 2);
+      ctx.fill();
+      // 穴の奥行き
+      ctx.fillStyle = '#5c2c06';
+      ctx.beginPath();
+      ctx.arc(0, -6, 27, 0, Math.PI * 2);
+      ctx.fill();
+      // 斜めに飛び出す立体ペンと色鉛筆！
+      const pens = [
+        { x: -12, y: -8, tx: -22, ty: -34, col: '#ff595e' },
+        { x: 4, y: -12, tx: 10, ty: -38, col: '#1982c4' },
+        { x: 13, y: -3, tx: 28, ty: -26, col: '#8ac926' },
+        { x: -3, y: 2, tx: -6, ty: -24, col: '#ffca3a' }
+      ];
+      for (const p of pens) {
+        ctx.strokeStyle = p.col;
+        ctx.lineWidth = 11;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.tx, p.ty);
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(p.tx, p.ty, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+    } else if (f.kind === 'miniChest') {
+      // 落ち影
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      roundRect(-52, -26, 114, 88, 16);
+      ctx.fill();
+      // チェストの正面引き出し段（少し手前に引き出された立体表現！）
+      ctx.fillStyle = '#8e7dbe';
+      roundRect(-56, -24, 112, 78, 14);
+      ctx.fill();
+      // 引き出し前板＋丸い木の取っ手ノブ
+      ctx.fillStyle = '#ffafcc';
+      roundRect(-46, 26, 92, 22, 6);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(-22, 39, 5, 0, Math.PI * 2);
+      ctx.arc(22, 39, 5, 0, Math.PI * 2);
+      ctx.fill();
+      // チェストの天板
+      ctx.fillStyle = '#cdb4db';
+      roundRect(-56, -40, 112, 68, 14);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 2;
+      roundRect(-50, -34, 100, 56, 10);
+      ctx.stroke();
+
+    } else if (f.kind === 'mug') {
+      const drinkCol = lerpColor(s1.drinkColor, s2.drinkColor, bt);
+      // ソーサーお皿の影と立体皿
+      ctx.fillStyle = 'rgba(0,0,0,0.2)';
+      ctx.beginPath();
+      ctx.ellipse(5, 12, 45, 38, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(0, 6, 43, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 3, 41, 0, Math.PI * 2);
+      ctx.fill();
+      // カップ取っ手
+      ctx.strokeStyle = '#f1f5f9';
+      ctx.lineWidth = 8;
+      ctx.beginPath();
+      ctx.arc(27, -2, 13, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.stroke();
+      // カップ側面厚み
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(0, 4, 30, 0, Math.PI * 2);
+      ctx.fill();
+      // カップ飲み口
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, -5, 30, 0, Math.PI * 2);
+      ctx.fill();
+      // 飲み物水面
+      ctx.fillStyle = drinkCol;
+      ctx.beginPath();
+      ctx.arc(0, -4, 24, 0, Math.PI * 2);
+      ctx.fill();
+      // ふんわり湯気
+      ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+      ctx.lineWidth = 2.5;
+      const wy = Math.sin(state.time * 3) * 4;
+      ctx.beginPath();
+      ctx.arc(wy, -10, 9, 0.2, 2.3);
+      ctx.stroke();
+
+    } else if (f.kind === 'plantPot') {
+      const isNight = (s1.id === 'night' && bt < 0.5) || (s2.id === 'night' && bt >= 0.5);
+      // 鉢の影と側面
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.beginPath();
+      ctx.ellipse(5, 13, 37, 31, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#b54426';
+      ctx.beginPath();
+      ctx.arc(0, 8, 34, 0, Math.PI * 2);
+      ctx.fill();
+      // 素焼き鉢リム
+      ctx.fillStyle = '#e76f51';
+      ctx.beginPath();
+      ctx.arc(0, -3, 35, 0, Math.PI * 2);
+      ctx.fill();
+      // ふかふかの土
+      ctx.fillStyle = '#5d4037';
+      ctx.beginPath();
+      ctx.arc(0, -3, 25, 0, Math.PI * 2);
+      ctx.fill();
+      // 立体的に重なるロゼット葉っぱ
+      const sway = Math.sin(state.time * 2.4) * 0.1;
+      ctx.rotate(sway);
+      for (let k = 0; k < 6; k++) {
+        ctx.save();
+        ctx.rotate((k * Math.PI) / 3);
+        ctx.fillStyle = k % 2 === 0 ? '#40916c' : '#52b788';
+        ctx.beginPath();
+        ctx.ellipse(14, -4, 14, 7.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      ctx.fillStyle = isNight ? '#fde047' : '#ff85a1';
+      drawStarPath(0, -4, 5, 12, 6);
+      ctx.fill();
+
+    } else if (f.kind === 'bookStack') {
+      // 下の絵本の影と白いページ側面厚み！
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      roundRect(-48, -22, 106, 74, 12);
+      ctx.fill();
+      // 下の本（緑）の背＆白い紙束の厚み
+      ctx.fillStyle = '#2b9348';
+      roundRect(-52, -22, 100, 66, 10);
+      ctx.fill();
+      ctx.fillStyle = '#fffdf7';
+      roundRect(-46, 26, 90, 13, 4);
+      ctx.fill();
+      ctx.fillStyle = '#55a630';
+      roundRect(-52, -32, 100, 60, 10);
+      ctx.fill();
+
+      // 上に少し斜めに重なる2冊目の絵本（オレンジ）
+      ctx.save();
+      ctx.rotate(0.11);
+      ctx.fillStyle = '#d97706';
+      roundRect(-44, -22, 88, 56, 9);
+      ctx.fill();
+      ctx.fillStyle = '#fffdf7';
+      roundRect(-38, 20, 78, 10, 3);
+      ctx.fill();
+      ctx.fillStyle = '#ff9f1c';
+      roundRect(-44, -30, 88, 52, 9);
+      ctx.fill();
+      ctx.fillStyle = '#fff3b0';
+      drawStarPath(0, -4, 5, 14, 6.5);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function draw3DArchPillars(f) {
+    ctx.save();
+    const lx = f.x - f.w * 0.38;
+    const rx = f.x + f.w * 0.38;
+    // 柱の落ち影と円柱胴体
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath();
+    ctx.ellipse(lx + 4, f.y + 10, f.pillarR, f.pillarR * 0.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(rx + 4, f.y + 10, f.pillarR, f.pillarR * 0.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#c95b59';
+    ctx.beginPath();
+    ctx.arc(lx, f.y + 5, f.pillarR, 0, Math.PI * 2);
+    ctx.arc(rx, f.y + 5, f.pillarR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f28482';
+    ctx.beginPath();
+    ctx.arc(lx, f.y - 4, f.pillarR, 0, Math.PI * 2);
+    ctx.arc(rx, f.y - 4, f.pillarR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function draw3DArchRoof(f) {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    // 橋の屋根の厚み側面
+    ctx.fillStyle = 'rgba(82, 115, 108, 0.92)';
+    roundRect(-f.w * 0.5, -14, f.w, 36, 14);
+    ctx.fill();
+    // 橋の上面
+    ctx.fillStyle = 'rgba(132, 165, 157, 0.95)';
+    roundRect(-f.w * 0.5, -24, f.w, 36, 14);
+    ctx.fill();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2.5;
+    roundRect(-f.w * 0.5 + 6, -18, f.w - 12, 24, 9);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // キラキラのビー玉描画
+  // =========================================================
+  function drawMarble(m, isNightGlow) {
+    const pal = MARBLE_PALETTES[m.paletteIdx % MARBLE_PALETTES.length];
+    const zOff = m.hopZ || 0;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(m.x + 4 + zOff * 0.25, m.y + 5 + zOff * 0.3, m.r * 0.92, m.r * 0.75, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(m.x, m.y - zOff);
+
+    if (isNightGlow || m.isRainbow) {
+      ctx.fillStyle = m.isRainbow ? 'rgba(253, 224, 71, 0.38)' : 'rgba(186, 230, 253, 0.25)';
+      ctx.beginPath();
+      ctx.arc(0, 0, m.r + 5.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const grad = ctx.createRadialGradient(-m.r * 0.32, -m.r * 0.32, m.r * 0.1, 0, 0, m.r);
+    if (m.isRainbow) {
+      const hue = (state.time * 120 + m.sparklePhase * 50) % 360;
+      grad.addColorStop(0, '#ffffff');
+      grad.addColorStop(0.45, `hsl(${hue}, 92%, 65%)`);
+      grad.addColorStop(1, `hsl(${(hue + 90) % 360}, 85%, 45%)`);
+    } else {
+      grad.addColorStop(0, pal.rim);
+      grad.addColorStop(0.5, pal.core);
+      grad.addColorStop(1, pal.mid);
+    }
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, m.r, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.rotate(m.rot);
+    ctx.fillStyle = pal.swirl;
+    ctx.globalAlpha = 0.68;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, m.r * 0.68, m.r * 0.26, 0.35, 0, Math.PI * 2);
+    ctx.fill();
+    if (m.isRainbow) {
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = '#ffffff';
+      drawStarPath(0, 0, 4, m.r * 0.56, m.r * 0.22);
+      ctx.fill();
+    }
+    ctx.restore();
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.beginPath();
+    ctx.ellipse(-m.r * 0.34, -m.r * 0.36, m.r * 0.33, m.r * 0.21, -0.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    const tw = Math.sin(m.sparklePhase);
+    if (tw > 0.72) {
+      const s = (tw - 0.72) * 3.8 * 7;
+      ctx.fillStyle = '#ffffff';
+      drawStarPath(m.r * 0.32, -m.r * 0.35, 4, s, s * 0.32);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 欠陥3修正：連鎖コール波線（近くの動物も一緒に興奮して押しに来る視覚演出！）
+  // =========================================================
+  function drawChainLinks() {
+    for (const cl of state.chainLinks) {
+      if (cl.t < 0) continue;
+      const prog = clamp(cl.t / cl.dur, 0, 1);
+      const tx = cl.target.x;
+      const ty = cl.target.y;
+
+      ctx.save();
+      ctx.globalAlpha = (1 - prog) * 0.9;
+      ctx.strokeStyle = '#ff4d6d';
+      ctx.lineWidth = 4.5 * (1 - prog * 0.4);
+      ctx.lineCap = 'round';
+
+      // ビリビリッ！と伝わるジグザグ呼びかけライン
+      const segs = 6;
+      const dx = tx - cl.ax;
+      const dy = ty - cl.ay;
+      const perpX = -dy / (Math.hypot(dx, dy) || 1);
+      const perpY = dx / (Math.hypot(dx, dy) || 1);
+
+      ctx.beginPath();
+      ctx.moveTo(cl.ax, cl.ay);
+      for (let s = 1; s < segs; s++) {
+        const f = s / segs;
+        constamp = (s % 2 === 0 ? 1 : -1) * 10 * Math.sin(prog * Math.PI);
+        ctx.lineTo(cl.ax + dx * f + perpX * constamp, cl.ay + dy * f + perpY * constamp);
+      }
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+
+      // 伝播する光玉
+      const px = lerp(cl.ax, tx, prog);
+      const py = lerp(cl.ay, ty, prog);
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(px, py, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+  let constamp = 0;
+
+  // =========================================================
+  // 欠陥3修正：動物を大きく「全身（胴体・手足・翼・ハサミ・尻尾）」で描き、
+  // 指に向かって前足を突っ張り、集団でグイグイ押し返す動きをはっきり見せる！
+  // =========================================================
+  function drawFullBodyAnimal(a) {
+    const sp = SPECIES[a.speciesIdx];
+    const isAngry = state.finger.active && a.scatterTimer <= 0 && a.celebrateTimer <= 0;
+    const isExcited = a.excitedTimer > 0;
+    const isPushing = a.pushingContact > 0.15;
+    const z = a.jumpZ || (sp.id === 'crow' ? 10 + Math.sin(a.animPhase) * 5 : 0);
+
+    // アリの行列の後ろ3匹もすべて3節の全身＋6本脚で描画！
+    if (sp.id === 'ant' && a.trail.length > 0) {
+      for (let k = a.trail.length - 1; k >= 0; k--) {
+        const seg = a.trail[k];
+        drawFullAntBody(seg.x, seg.y, seg.facing, 0.82, a.animPhase - k * 1.1, isAngry, isExcited, false);
+      }
+    }
+
+    if (sp.id === 'ant') {
+      drawFullAntBody(a.x, a.y - z, a.facing, 1.05, a.animPhase, isAngry, isExcited, isPushing, a.celebrateTimer > 0);
+      return;
+    }
+
+    ctx.save();
+    // しっかりした立体落ち影
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
+    ctx.beginPath();
+    ctx.ellipse(a.x, a.y + sp.radius * 0.72, sp.radius * 0.98, sp.radius * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.translate(a.x, a.y - z);
+
+    // 連鎖興奮中は足元に赤いダッシュリング＋スピード線！
+    if (isExcited) {
+      ctx.strokeStyle = 'rgba(255, 77, 109, 0.75)';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.ellipse(0, sp.radius * 0.45, sp.radius * 1.15, sp.radius * 0.65, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 進行方向または押している指の方向へ前傾リーン！
+    const flipX = Math.cos(a.facing) < -0.1 ? -1 : 1;
+    const walkCycle = Math.sin(a.animPhase);
+    const walkCycleCos = Math.cos(a.animPhase);
+    const pushReach = isPushing ? 10 + Math.sin(state.time * 35) * 3.5 : 0;
+
+    ctx.translate(0, Math.abs(walkCycle) * -3.5);
+
+    if (sp.id === 'cat') {
+      // ★ ネコ（全身：しなやかな胴体・4本脚・縞模様・大きなしっぽ・前に突き出す肉球両前足！）
+      ctx.save();
+      ctx.scale(flipX, 1);
+      if (a.pounceCharge > 0) ctx.scale(1.18, 0.82);
+      if (isPushing) ctx.rotate(0.14); // ぐいっと前傾姿勢！
+
+      // ピンと立った大きな縞しっぽ
+      ctx.strokeStyle = sp.color;
+      ctx.lineWidth = 9;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-24, 6);
+      ctx.quadraticCurveTo(-42, -6 + walkCycle * 8, -36, -24);
+      ctx.stroke();
+
+      // 後ろ足2本
+      ctx.fillStyle = '#e08e45';
+      ctx.beginPath();
+      ctx.ellipse(-18 + walkCycle * 6, 20, 7.5, 11, 0.2, 0, Math.PI * 2);
+      ctx.ellipse(-8 - walkCycle * 6, 22, 7.5, 11, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 胴体（横長のぷっくりボディ＋白いお腹＋背中のトラ縞）
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.ellipse(-7, 8, 25, 17, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sp.accent;
+      ctx.beginPath();
+      ctx.ellipse(-5, 14, 17, 9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#c86d25';
+      ctx.fillRect(-16, -7, 4, 10);
+      ctx.fillRect(-9, -8, 4, 10);
+
+      // 前足（通常はトコトコ歩き、指に接触中は前へガシッ！と両肉球を突き出して押し返す！）
+      if (isPushing) {
+        for (const py of [-3, 9]) {
+          ctx.fillStyle = sp.color;
+          roundRect(8, py, 24 + pushReach * 0.6, 10, 5);
+          ctx.fill();
+          // ピンクの肉球パッド！
+          ctx.fillStyle = '#fff3e6';
+          ctx.beginPath();
+          ctx.arc(32 + pushReach * 0.6, py + 5, 6.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#ff758f';
+          ctx.beginPath();
+          ctx.arc(33 + pushReach * 0.6, py + 5, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        ctx.fillStyle = sp.color;
+        ctx.beginPath();
+        ctx.ellipse(8 - walkCycle * 7, 21, 7, 11, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(15 + walkCycle * 7, 19, 7, 11, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 頭と三角耳
+      ctx.translate(12, -6);
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.moveTo(-16, -8); ctx.lineTo(-14, -27); ctx.lineTo(-2, -16);
+      ctx.moveTo(15, -8); ctx.lineTo(14, -27); ctx.lineTo(3, -16);
+      ctx.fill();
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath();
+      ctx.moveTo(-13, -10); ctx.lineTo(-12, -22); ctx.lineTo(-4, -15);
+      ctx.moveTo(13, -10); ctx.lineTo(12, -22); ctx.lineTo(5, -15);
+      ctx.fill();
+
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, 19, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#6d4c41';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(10, 3); ctx.lineTo(23, 1);
+      ctx.moveTo(10, 7); ctx.lineTo(23, 8);
+      ctx.stroke();
+
+      drawExpressiveFace(4, -2, isAngry, isExcited, a.sleepTimer > 0, a.celebrateTimer > 0);
+      ctx.restore();
+
+    } else if (sp.id === 'crab') {
+      // ★ カニ（全身：6本の節足＋太い腕＋巨大な両ハサミを指の方向へグイグイ突き出す！）
+      ctx.save();
+      const pushAng = isPushing ? a.facing : (Math.PI * -0.5);
+
+      // 左右3本ずつの動く歩き脚
+      ctx.strokeStyle = '#c9184a';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      for (const side of [-1, 1]) {
+        for (let leg = 0; leg < 3; leg++) {
+          const wig = Math.sin(a.animPhase + leg * 1.3 + side) * 5;
+          ctx.beginPath();
+          ctx.moveTo(side * 16, -2 + leg * 7);
+          ctx.lineTo(side * 28, -4 + leg * 8 + wig * 0.5);
+          ctx.lineTo(side * 34, 6 + leg * 8 + wig);
+          ctx.stroke();
+        }
+      }
+
+      // 甲羅ボディ
+      ctx.fillStyle = '#c9184a';
+      ctx.beginPath();
+      ctx.ellipse(0, 6, 25, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, 25, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 大きく突き出した両腕と巨大ハサミ！（押すときは指の方向へガシガシ伸ばす！）
+      ctx.save();
+      if (isPushing) ctx.rotate(pushAng + Math.PI * 0.5);
+      const pinch = Math.abs(Math.sin(a.animPhase * 1.4)) * 0.45;
+      for (const side of [-1, 1]) {
+        const armY = -20 - pushReach * 0.7;
+        ctx.strokeStyle = '#ff758f';
+        ctx.lineWidth = 6.5;
+        ctx.beginPath();
+        ctx.moveTo(side * 14, -6);
+        ctx.lineTo(side * 23, armY);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ff4d6d';
+        ctx.beginPath();
+        ctx.arc(side * 23, armY - 4, 12.5, pinch, Math.PI * 2 - pinch);
+        ctx.lineTo(side * 23, armY - 4);
+        ctx.fill();
+        ctx.fillStyle = '#ffd166';
+        ctx.beginPath();
+        ctx.arc(side * 23, armY - 4, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // ニョキッと出た目玉茎
+      ctx.strokeStyle = sp.color;
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(-8, -10); ctx.lineTo(-9, -20);
+      ctx.moveTo(8, -10); ctx.lineTo(9, -20);
+      ctx.stroke();
+      drawExpressiveFace(0, -19, isAngry, isExcited, a.sleepTimer > 0, a.celebrateTimer > 0);
+      ctx.restore();
+
+    } else if (sp.id === 'crow') {
+      // ★ カラス（全身：広げた大きな両翼・尾羽・胴体・黄色い脚・鋭いクチバシ突進！）
+      ctx.save();
+      ctx.scale(flipX, 1);
+      if (isPushing) ctx.rotate(0.2);
+
+      const flap = Math.sin(a.animPhase * 1.7) * 16;
+
+      // 扇形の尾羽
+      ctx.fillStyle = '#1b1f2e';
+      ctx.beginPath();
+      ctx.moveTo(-14, 4);
+      ctx.lineTo(-38, -4);
+      ctx.lineTo(-36, 12);
+      ctx.closePath();
+      ctx.fill();
+
+      // 奥の大きな翼
+      ctx.fillStyle = '#1b1f2e';
+      ctx.beginPath();
+      ctx.moveTo(-4, -4);
+      ctx.quadraticCurveTo(-18, -32 + flap, -34, -14 + flap);
+      ctx.quadraticCurveTo(-16, 2, -4, 4);
+      ctx.fill();
+
+      // 黄色い両脚（押すときは前にキック！）
+      ctx.strokeStyle = '#ffb703';
+      ctx.lineWidth = 3.5;
+      const legX = isPushing ? 16 : -2;
+      ctx.beginPath();
+      ctx.moveTo(-4, 14); ctx.lineTo(legX, 24);
+      ctx.moveTo(4, 14); ctx.lineTo(legX + 7, 23);
+      ctx.stroke();
+
+      // ぷっくり胴体と胸毛
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.ellipse(-3, 5, 22, 16, -0.15, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 手前の大きな羽ばたく翼
+      ctx.fillStyle = '#3d4461';
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.quadraticCurveTo(-14, -28 - flap, -30, -8 - flap);
+      ctx.quadraticCurveTo(-14, 12, 2, 8);
+      ctx.fill();
+
+      // 頭と大きなクチバシ
+      ctx.translate(14 + pushReach * 0.4, -7);
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, 15.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = sp.accent;
+      ctx.beginPath();
+      ctx.moveTo(11, -5);
+      ctx.lineTo(30, 1);
+      ctx.lineTo(11, 7);
+      ctx.closePath();
+      ctx.fill();
+
+      drawExpressiveFace(3, -3, isAngry, isExcited, false, a.celebrateTimer > 0, false);
+      ctx.restore();
+
+    } else if (sp.id === 'hamster') {
+      // ★ ハムスター（全身：ころころ2頭身ボディ・短い4本手足で一生懸命ツッパリ押し！）
+      ctx.save();
+      ctx.scale(flipX, 1);
+      if (isPushing) ctx.rotate(0.15);
+
+      // ちょこんとした丸しっぽ＆後ろ足
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(-23, 12, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffb5a7';
+      ctx.beginPath();
+      ctx.ellipse(-12 + walkCycle * 5, 23, 7, 5, 0, 0, Math.PI * 2);
+      ctx.ellipse(6 - walkCycle * 5, 23, 7, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ぷっくり全身ボディ（上半分ゴールデン・下半分真っ白）
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.ellipse(-2, 4, 24, 21, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(2, 10, 19, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 丸い両耳
+      ctx.fillStyle = '#d4a373';
+      ctx.beginPath();
+      ctx.arc(-8, -17, 7.5, 0, Math.PI * 2);
+      ctx.arc(10, -17, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // ぷっくり膨らんだほっぺ袋！
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(15, 3, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ff8fab';
+      ctx.beginPath();
+      ctx.arc(16, 3, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 一生懸命前に突き出す小さな両手！
+      ctx.fillStyle = '#ffb5a7';
+      if (isPushing) {
+        roundRect(14, -1, 16 + pushReach * 0.5, 7, 3.5);
+        ctx.fill();
+        roundRect(14, 8, 16 + pushReach * 0.5, 7, 3.5);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(14, 10 + walkCycleCos * 3, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      drawExpressiveFace(8, -5, isAngry, isExcited, a.sleepTimer > 0, a.celebrateTimer > 0, false);
+      ctx.restore();
+
+    } else if (sp.id === 'frog') {
+      // ★ カエル（全身：バネのような長い後ろ足＋水かき前足ツッパリ！）
+      ctx.save();
+      ctx.scale(flipX, 1);
+
+      // 折りたたんだ（ジャンプ時は伸びる！）太い後ろ足
+      const stretch = z > 4 ? 14 : 0;
+      ctx.strokeStyle = '#2d6a4f';
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-10, 12);
+      ctx.lineTo(-24 - stretch, 4 + stretch * 0.5);
+      ctx.lineTo(-14 - stretch, 22);
+      ctx.lineTo(-4, 23);
+      ctx.stroke();
+
+      // 胴体とお腹
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 5, 24, 18, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = sp.accent;
+      ctx.beginPath();
+      ctx.ellipse(4, 10, 16, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 水かきつきの両前足（押すときはビシッと前へパーを出す！）
+      ctx.strokeStyle = sp.color;
+      ctx.lineWidth = 6.5;
+      if (isPushing) {
+        const fx = 26 + pushReach * 0.6;
+        ctx.beginPath();
+        ctx.moveTo(10, 4); ctx.lineTo(fx, -2);
+        ctx.moveTo(10, 11); ctx.lineTo(fx, 11);
+        ctx.stroke();
+        // 水かきパーの手
+        ctx.fillStyle = '#74c69d';
+        ctx.beginPath();
+        ctx.arc(fx + 2, -2, 6, 0, Math.PI * 2);
+        ctx.arc(fx + 2, 11, 6, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(10, 10); ctx.lineTo(14 + walkCycle * 4, 23);
+        ctx.stroke();
+      }
+
+      // 飛び出た大きなカエル目玉
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.arc(4, -12, 9.5, 0, Math.PI * 2);
+      ctx.arc(15, -11, 9.5, 0, Math.PI * 2);
+      ctx.fill();
+      drawExpressiveFace(10, -12, isAngry, isExcited, a.sleepTimer > 0, a.celebrateTimer > 0);
+      ctx.restore();
+
+    } else if (sp.id === 'hedgehog') {
+      // ★ ハリネズミ（全身：背中の立派な針山＋4本の短い脚＋とがったお鼻で重戦車タックル！）
+      ctx.save();
+      ctx.scale(flipX, 1);
+
+      // トコトコ走る4本脚
+      ctx.fillStyle = '#5c3a21';
+      ctx.beginPath();
+      ctx.ellipse(-14 + walkCycle * 6, 20, 6, 8, 0, 0, Math.PI * 2);
+      ctx.ellipse(-2 - walkCycle * 6, 21, 6, 8, 0, 0, Math.PI * 2);
+      ctx.ellipse(10 + walkCycle * 6, 20, 6, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 背中のボリューミーなトゲトゲ山
+      ctx.fillStyle = '#582f0e';
+      ctx.beginPath();
+      const spikes = 11;
+      for (let i = 0; i <= spikes; i++) {
+        const ang = Math.PI * 1.15 - (i / spikes) * Math.PI * 1.15;
+        const rOuter = 31 + (isPushing ? 4 : 0);
+        const rInner = 21;
+        const px = -4 + Math.cos(ang) * rOuter;
+        const py = 6 - Math.sin(ang) * rOuter;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+        const midAng = ang - (Math.PI * 0.55) / spikes;
+        ctx.lineTo(-4 + Math.cos(midAng) * rInner, 6 - Math.sin(midAng) * rInner);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // クリーム色のお顔と前足突進
+      ctx.fillStyle = '#ede0d4';
+      ctx.beginPath();
+      ctx.ellipse(10 + pushReach * 0.3, 6, 19, 14, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 黒い丸鼻
+      ctx.fillStyle = '#2b1d12';
+      ctx.beginPath();
+      ctx.arc(29 + pushReach * 0.3, 5, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (isPushing) {
+        ctx.fillStyle = '#d5bdaf';
+        roundRect(18, 10, 16 + pushReach * 0.4, 7, 3.5);
+        ctx.fill();
+      }
+
+      drawExpressiveFace(15 + pushReach * 0.3, 1, isAngry, isExcited, a.sleepTimer > 0, a.celebrateTimer > 0, false);
+      ctx.restore();
+    }
+
+    if (a.sleepTimer > 0 && !state.finger.active) {
+      const bR = 4.5 + Math.sin(state.time * 4) * 2;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(20, -22, bR + 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // アリも単なる丸顔ではなく「腹・胸・頭＋6本脚＋触角＋アゴ」の可愛い全身マスコットで描画！
+  function drawFullAntBody(x, y, facing, scale, phase, isAngry, isExcited, isPushing, isCelebrating = false) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+
+    // 影
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.beginPath();
+    ctx.ellipse(0, 14, 22, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const flipX = Math.cos(facing) < -0.1 ? -1 : 1;
+    ctx.scale(flipX, 1);
+    const walk = Math.sin(phase) * 4;
+    const bodyCol = isExcited ? '#c9184a' : '#9c3d28';
+    const lightCol = isExcited ? '#ff4d6d' : '#b55239';
+
+    // 6本のちょこちょこ動く脚
+    ctx.strokeStyle = '#5f1d11';
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    for (let l = -1; l <= 1; l++) {
+      const off = (l % 2 === 0 ? walk : -walk);
+      ctx.beginPath();
+      ctx.moveTo(l * 6 - 3, 5);
+      ctx.lineTo(l * 8 - 3 + off, 16);
+      ctx.stroke();
+    }
+
+    // ぷっくり腹部（おしり）
+    ctx.fillStyle = bodyCol;
+    ctx.beginPath();
+    ctx.ellipse(-16, 2, 11, 9, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 胸部（まんなか）
+    ctx.fillStyle = lightCol;
+    ctx.beginPath();
+    ctx.ellipse(-3, 3, 7.5, 6.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 前の2本の手でワッショイ押し！
+    if (isPushing) {
+      ctx.strokeStyle = lightCol;
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.moveTo(8, 2); ctx.lineTo(24, -2);
+      ctx.moveTo(8, 6); ctx.lineTo(24, 7);
+      ctx.stroke();
+    }
+
+    // 大きな頭部＋触角
+    ctx.strokeStyle = '#5f1d11';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(10, -10); ctx.lineTo(17, -19);
+    ctx.moveTo(14, -9); ctx.lineTo(23, -16);
+    ctx.stroke();
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.arc(17, -19, 2.8, 0, Math.PI * 2);
+    ctx.arc(23, -16, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = lightCol;
+    ctx.beginPath();
+    ctx.arc(10, -1, 11, 0, Math.PI * 2);
+    ctx.fill();
+
+    drawExpressiveFace(13, -2, isAngry, isExcited, false, isCelebrating, false, 0.82);
+    ctx.restore();
+  }
+
+  function drawExpressiveFace(ox, oy, isAngry, isExcited, isSleeping, isCelebrating, symmetric = true, scale = 1) {
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+
+    const positions = symmetric ? [-6.5, 6.5] : [2];
+
+    if (isCelebrating) {
+      ctx.strokeStyle = '#1d1d1d';
+      ctx.lineWidth = 2.8;
+      for (const px of positions) {
+        ctx.beginPath();
+        ctx.arc(px, 0, 4.5, Math.PI, 0);
+        ctx.stroke();
+      }
+    } else if (isSleeping) {
+      ctx.strokeStyle = '#1d1d1d';
+      ctx.lineWidth = 2.2;
+      for (const px of positions) {
+        ctx.beginPath();
+        ctx.arc(px, 0, 4, 0, Math.PI);
+        ctx.stroke();
+      }
+    } else {
+      for (const px of positions) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(px, 0, 5.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = isExcited ? '#d00000' : '#1d1d1d';
+        ctx.beginPath();
+        ctx.arc(px + 1, 0, 2.9, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (isAngry) {
+        ctx.strokeStyle = '#1d1d1d';
+        ctx.lineWidth = 2.8;
+        if (symmetric) {
+          ctx.beginPath();
+          ctx.moveTo(-12, -6); ctx.lineTo(-3, -2.5);
+          ctx.moveTo(12, -6); ctx.lineTo(3, -2.5);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(-4, -6.5); ctx.lineTo(7, -2.5);
+          ctx.stroke();
+        }
+      }
+    }
+
+    if (isExcited || isCelebrating) {
+      ctx.fillStyle = 'rgba(255, 77, 109, 0.8)';
+      if (symmetric) {
+        ctx.beginPath();
+        ctx.arc(-11, 6, 4.2, 0, Math.PI * 2);
+        ctx.arc(11, 6, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(0, 6, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // =========================================================
+  // プレイヤーの「ゆび」アバター＆端バンパー描画
+  // =========================================================
+  function drawActiveEdgeGuides() {
+    const fg = state.finger;
+    const desk = getDeskBounds();
+    const dEdge = Math.min(
+      fg.x - desk.left,
+      desk.right - fg.x,
+      fg.y - desk.top,
+      desk.bottom - fg.y
+    );
+
+    if (dEdge < 135) {
+      const warnAlpha = clamp((135 - dEdge) / 110, 0, 0.62);
+      ctx.save();
+      ctx.strokeStyle = `rgba(255, 77, 109, ${warnAlpha})`;
+      ctx.lineWidth = 14;
+      ctx.setLineDash([18, 12]);
+      ctx.lineDashOffset = -state.time * 60;
+      roundRect(desk.left + 6, desk.top + 6, desk.right - desk.left - 12, desk.bottom - desk.top - 12, 16);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  function drawFingerAvatar() {
+    const fg = state.finger;
+
+    if (fg.evictedPop) {
+      const p = fg.evictedPop;
+      ctx.save();
+      ctx.globalAlpha = clamp(1 - p.t / p.dur, 0, 1);
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      drawCuteFingerGraphic(true);
+      ctx.restore();
+    }
+
+    if (!fg.active) return;
+
+    ctx.save();
+    const pushDist = dist(fg.rawX, fg.rawY, fg.x, fg.y);
+    if (pushDist > 6) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.28)';
+      ctx.beginPath();
+      ctx.arc(fg.rawX, fg.rawY, 13, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = pushDist > 50 ? 'rgba(255, 77, 109, 0.8)' : 'rgba(56, 189, 248, 0.7)';
+      ctx.lineWidth = 4.5;
+      ctx.setLineDash([8, 7]);
+      ctx.beginPath();
+      ctx.moveTo(fg.rawX, fg.rawY);
+      ctx.lineTo(fg.x, fg.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const pulseR = 32 + Math.sin(state.time * 8) * 3;
+    ctx.strokeStyle = fg.pushStress > 0.3 ? '#ff4d6d' : '#38bdf8';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(fg.x, fg.y, pulseR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const shakeX = fg.pushStress > 0.2 ? Math.sin(state.time * 50) * 4 * fg.pushStress : 0;
+    const shakeY = fg.pushStress > 0.2 ? Math.cos(state.time * 44) * 4 * fg.pushStress : 0;
+    ctx.translate(fg.x + shakeX, fg.y + shakeY);
+    drawCuteFingerGraphic(fg.pushStress > 0.28);
+    ctx.restore();
+  }
+
+  function drawCuteFingerGraphic(isStressed) {
+    ctx.save();
+    ctx.rotate(-0.22);
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    roundRect(-12, -4, 32, 54, 15);
+    ctx.fill();
+
+    ctx.fillStyle = isStressed ? '#ffccd5' : '#ffe5d9';
+    ctx.strokeStyle = isStressed ? '#ff4d6d' : '#d48c70';
+    ctx.lineWidth = 3.2;
+
+    roundRect(-14, -14, 26, 46, 13);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(3, 29, 21, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    roundRect(-9, -10, 16, 12, 6);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 環境パーティクル・エフェクト描画
+  // =========================================================
+  function drawAmbientOverlay(s1, s2, bt) {
+    const pType = bt < 0.5 ? s1.particleType : s2.particleType;
+    ctx.save();
+    for (const p of state.ambientParts) {
+      const alpha = 0.4 + Math.sin(p.phase) * 0.22;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      if (pType === 'sparkle') {
+        ctx.fillStyle = `rgba(255, 245, 170, ${alpha})`;
+        drawStarPath(0, 0, 4, p.size * 1.35, p.size * 0.42);
+        ctx.fill();
+      } else if (pType === 'leaf') {
+        ctx.fillStyle = `rgba(116, 198, 157, ${alpha + 0.1})`;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, p.size * 1.4, p.size * 0.7, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pType === 'bubble') {
+        ctx.strokeStyle = `rgba(255, 252, 240, ${alpha + 0.18})`;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * 1.15, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = `rgba(253, 224, 71, ${alpha + 0.25})`;
+        drawStarPath(0, 0, 4, p.size * 1.1, p.size * 0.4);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawEffects() {
+    for (const ef of state.effects) {
+      if (ef.t < 0) continue;
+      const prog = clamp(ef.t / ef.dur, 0, 1);
+
+      ctx.save();
+      if (ef.type === 'ripple') {
+        ctx.globalAlpha = 1 - prog;
+        ctx.strokeStyle = ef.color;
+        ctx.lineWidth = ef.lineWidth * (1 - prog * 0.5);
+        ctx.beginPath();
+        ctx.arc(ef.x, ef.y, lerp(ef.r, ef.maxR, prog), 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (ef.type === 'star') {
+        ctx.globalAlpha = 1 - prog;
+        ctx.translate(ef.x, ef.y);
+        ctx.rotate(ef.rot + prog * 4);
+        ctx.fillStyle = ef.color;
+        drawStarPath(0, 0, 5, ef.size, ef.size * 0.48);
+        ctx.fill();
+      } else if (ef.type === 'pushSpark') {
+        // 動物が指をグイグイ押している接触面の衝撃マーク！
+        ctx.globalAlpha = 1 - prog;
+        ctx.translate(ef.x, ef.y);
+        ctx.rotate(ef.ang);
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 3.5;
+        ctx.lineCap = 'round';
+        for (const a of [-0.5, 0, 0.5]) {
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * 4, Math.sin(a) * 4);
+          ctx.lineTo(Math.cos(a) * (14 + prog * 12), Math.sin(a) * (14 + prog * 12));
+          ctx.stroke();
+        }
+      } else if (ef.type === 'alertMark') {
+        const pop = Math.sin(prog * Math.PI);
+        ctx.translate(ef.x, ef.y - prog * 16);
+        ctx.scale(0.9 + pop * 0.55, 0.9 + pop * 0.55);
+        ctx.fillStyle = '#ff4d6d';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        for (const ox of [-6, 6]) {
+          roundRect(ox - 4, -17, 8, 15, 3.5);
+          ctx.fill(); ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(ox, 4, 3.8, 0, Math.PI * 2);
+          ctx.fill(); ctx.stroke();
+        }
+      } else if (ef.type === 'flyingBadge') {
+        const ease = prog < 0.35 ? 0 : (prog - 0.35) / 0.65;
+        const targetX = W * 0.72;
+        const targetY = TOP_BAR_H * 0.5;
+        const x = lerp(ef.sx, targetX, ease * ease);
+        const y = lerp(ef.sy, targetY, ease * ease) - Math.sin(prog * Math.PI) * 55;
+        const sc = prog < 0.35 ? lerp(0.6, 1.9, prog / 0.35) : lerp(1.9, 1.0, ease);
+        drawLargeSmugBadge(x, y, 22 * sc, ef.speciesIdx, ef.expr);
+      }
+      ctx.restore();
+    }
+  }
+
+  // =========================================================
+  // 欠陥2修正：上の帯を細く（52px）してベージュの空き地をなくし、
+  // 大きなキラキラビー玉と大きな得意げな顔（ドヤ顔）が端から端までぎっしり溜まる！
+  // =========================================================
+  function drawSlimCollectionBar() {
+    ctx.save();
+
+    // 細く明るい半透明ガラスウッドシェルフ（空き帯感ゼロ！）
+    ctx.fillStyle = 'rgba(255, 252, 246, 0.88)';
+    ctx.fillRect(0, 0, W, TOP_BAR_H);
+    ctx.fillStyle = 'rgba(180, 145, 110, 0.35)';
+    ctx.fillRect(0, TOP_BAR_H - 3, W, 3);
+
+    const cy = TOP_BAR_H * 0.5;
+    const centerX = W * 0.485;
+
+    // ---------------------------------------------------------
+    // 中央コンパクトカプセル：4段階の進行ゲージ付き時間帯ボタン（タップでも切替可）
+    // ---------------------------------------------------------
+    const stageCapsuleW = 128;
+    state.stageBtn.x = centerX;
+    state.stageBtn.y = cy;
+    state.stageBtn.w = stageCapsuleW;
+
+    ctx.fillStyle = 'rgba(235, 222, 206, 0.85)';
+    roundRect(centerX - stageCapsuleW * 0.5, 5, stageCapsuleW, TOP_BAR_H - 10, 20);
+    ctx.fill();
+
+    // 時間帯の進行プログレスバー（もうすぐ次の景色になるのが視覚的にわかる！）
+    const stageProg = clamp(state.stageTimer / STAGE_DURATION, 0, 1);
+    ctx.fillStyle = '#ffd166';
+    roundRect(centerX - stageCapsuleW * 0.5 + 6, TOP_BAR_H - 11, (stageCapsuleW - 12) * stageProg, 4, 2);
+    ctx.fill();
+
+    for (let si = 0; si < 4; si++) {
+      const ix = centerX - 45 + si * 30;
+      const active = state.stageIndex === si;
+      if (active) {
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ix, cy - 2, 13, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawStageMiniIcon(ix, cy - 2, si, active ? 1 : 0.38);
+    }
+
+    // ---------------------------------------------------------
+    // 左側ストリップ全域：集めたビー玉が大きく（直径28〜34px！）ズラリと溜まる！
+    // ---------------------------------------------------------
+    const leftStart = 12;
+    const leftEnd = centerX - stageCapsuleW * 0.5 - 12;
+    const availLeftW = Math.max(120, leftEnd - leftStart);
+
+    // 宝石箱ミニエンブレム
+    ctx.fillStyle = '#e63946';
+    roundRect(leftStart, cy - 17, 34, 34, 9);
+    ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    drawStarPath(leftStart + 17, cy, 5, 11, 5.5);
+    ctx.fill();
+
+    // ビー玉アイコンを大きく（半径14px＝直径28px！）並べる。たくさん溜まったら気持ちよく重なって密度アップ！
+    const totalMarblesShown = Math.min(state.collectedHistory.length, 28);
+    if (totalMarblesShown > 0) {
+      const mStartX = leftStart + 54;
+      const mSpanW = Math.max(40, availLeftW - 64);
+      const step = Math.min(26, mSpanW / Math.max(1, totalMarblesShown));
+      const sliceStart = state.collectedHistory.length - totalMarblesShown;
+
+      for (let i = 0; i < totalMarblesShown; i++) {
+        const pIdx = state.collectedHistory[sliceStart + i];
+        const pal = MARBLE_PALETTES[pIdx % MARBLE_PALETTES.length];
+        const mx = mStartX + i * step;
+        const my = cy + (i % 2 === 0 ? -1.5 : 1.5);
+        const mr = 14; // 前回の約2倍の大きなツヤツヤビー玉！
+
+        // 10個ごとの節目は大きな王冠スター宝石（半径17px）に進化！
+        const globalIdx = sliceStart + i + 1;
+        if (globalIdx % 10 === 0) {
+          ctx.fillStyle = '#f59e0b';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          drawStarPath(mx, my, 5, 18, 9);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = 'rgba(0,0,0,0.16)';
+          ctx.beginPath();
+          ctx.arc(mx + 1.5, my + 2, mr, 0, Math.PI * 2);
+          ctx.fill();
+
+          const g = ctx.createRadialGradient(mx - 4, my - 4, 2, mx, my, mr);
+          g.addColorStop(0, pal.rim);
+          g.addColorStop(0.5, pal.core);
+          g.addColorStop(1, pal.mid);
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(mx, my, mr, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(mx - 4.5, my - 4.5, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else {
+      // まだ0個のときも空き地に見えないよう、うっすら大きなビー玉シルエット枠を3つガイド表示
+      for (let g = 0; g < 3; g++) {
+        ctx.strokeStyle = 'rgba(160, 130, 100, 0.28)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(leftStart + 56 + g * 32, cy, 13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 右側ストリップ全域：得意げな動物の顔（ドヤ顔）が大きく（直径38px！）溜まる！
+    // ---------------------------------------------------------
+    const rightStart = centerX + stageCapsuleW * 0.5 + 12;
+    const rightEnd = W - 56;
+    const availRightW = Math.max(120, rightEnd - rightStart);
+
+    // 追い出し蓄積パワーを示す肉球エンブレム
+    ctx.fillStyle = state.evictCount > 0 ? '#ff4d6d' : '#cbb89d';
+    ctx.beginPath();
+    ctx.arc(rightStart + 16, cy, 16, 0, Math.PI * 2);
+    ctx.fill();
+    drawTinyPaw(rightStart + 16, cy + 1, '#ffffff', 1.3);
+
+    const badgeCount = state.smugBadges.length;
+    if (badgeCount > 0) {
+      const showCount = Math.min(badgeCount, 18);
+      const bStartX = rightStart + 54;
+      const bSpanW = Math.max(40, availRightW - 64);
+      const step = Math.min(34, bSpanW / Math.max(1, showCount));
+      const bSliceStart = badgeCount - showCount;
+
+      for (let i = 0; i < showCount; i++) {
+        const b = state.smugBadges[bSliceStart + i];
+        const hop = b.bounce > 0 ? Math.abs(Math.sin(b.bounce * Math.PI * 2)) * 9 : 0;
+        b.drawX = bStartX + i * step;
+        b.drawY = cy - hop;
+        // 半径18.5px（直径37px＋耳や王冠！）の特大ドヤ顔メダル！
+        drawLargeSmugBadge(b.drawX, b.drawY, 18.5, b.speciesIdx, b.expr);
+      }
+    } else {
+      for (let g = 0; g < 3; g++) {
+        ctx.strokeStyle = 'rgba(160, 130, 100, 0.28)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.arc(rightStart + 56 + g * 38, cy, 16, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 右端：コンパクトな音ON/OFFボタン
+    // ---------------------------------------------------------
+    state.soundBtn.x = W - 28;
+    state.soundBtn.y = cy;
+    ctx.fillStyle = Sound.muted ? '#d6ccc2' : '#ffd166';
+    ctx.beginPath();
+    ctx.arc(state.soundBtn.x, state.soundBtn.y, 18, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#5c4033';
+    ctx.beginPath();
+    ctx.moveTo(state.soundBtn.x - 8, state.soundBtn.y - 3.5);
+    ctx.lineTo(state.soundBtn.x - 3, state.soundBtn.y - 3.5);
+    ctx.lineTo(state.soundBtn.x + 2.5, state.soundBtn.y - 8.5);
+    ctx.lineTo(state.soundBtn.x + 2.5, state.soundBtn.y + 8.5);
+    ctx.lineTo(state.soundBtn.x - 3, state.soundBtn.y + 3.5);
+    ctx.lineTo(state.soundBtn.x - 8, state.soundBtn.y + 3.5);
+    ctx.closePath();
+    ctx.fill();
+
+    if (Sound.muted) {
+      ctx.strokeStyle = '#e63946';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(state.soundBtn.x - 9, state.soundBtn.y - 9);
+      ctx.lineTo(state.soundBtn.x + 9, state.soundBtn.y + 9);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = '#5c4033';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(state.soundBtn.x + 3.5, state.soundBtn.y, 6, -0.7, 0.7);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawStageMiniIcon(x, y, idx, alpha) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(x, y);
+    if (idx === 0) {
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(0, 2, 6.5, Math.PI, 0);
+      ctx.fill();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-8, 3); ctx.lineTo(8, 3);
+      ctx.stroke();
+    } else if (idx === 1) {
+      ctx.fillStyle = '#65a30d';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(0, 0, 4, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (idx === 2) {
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.arc(0, -1, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0284c7';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-7, 5); ctx.quadraticCurveTo(0, 2.5, 7, 5);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#312e81';
+      ctx.beginPath();
+      ctx.arc(0, 0, 8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(-1, 0, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#312e81';
+      ctx.beginPath();
+      ctx.arc(2, -1.5, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawTinyPaw(x, y, color, sc = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(sc, sc);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.ellipse(0, 2, 4, 3, 0, 0, Math.PI * 2);
+    ctx.arc(-3.6, -2.5, 1.8, 0, Math.PI * 2);
+    ctx.arc(0, -4, 1.8, 0, Math.PI * 2);
+    ctx.arc(3.6, -2.5, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 動物ごとの特徴（耳・ハサミ・クチバシ・ほっぺ・トゲ）がはっきり大きく読める特大ドヤ顔メダル！
+  function drawLargeSmugBadge(x, y, r, speciesIdx, expr) {
+    const sp = SPECIES[speciesIdx % SPECIES.length];
+    ctx.save();
+    ctx.translate(x, y);
+
+    // 立体影＆金メダル枠
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath();
+    ctx.arc(1.5, 2.5, r + 2.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffd166';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, r + 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 動物ごとのシルエット特徴
+    if (sp.id === 'cat') {
+      ctx.fillStyle = sp.color;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.85, -r * 0.35); ctx.lineTo(-r * 0.75, -r * 1.25); ctx.lineTo(-r * 0.15, -r * 0.85);
+      ctx.moveTo(r * 0.85, -r * 0.35); ctx.lineTo(r * 0.75, -r * 1.25); ctx.lineTo(r * 0.15, -r * 0.85);
+      ctx.fill();
+    } else if (sp.id === 'hamster') {
+      ctx.fillStyle = '#d4a373';
+      ctx.beginPath();
+      ctx.arc(-r * 0.72, -r * 0.72, r * 0.35, 0, Math.PI * 2);
+      ctx.arc(r * 0.72, -r * 0.72, r * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (sp.id === 'crab') {
+      ctx.fillStyle = '#ff4d6d';
+      ctx.beginPath();
+      ctx.arc(-r * 0.85, -r * 0.75, r * 0.36, 0.3, Math.PI * 1.8);
+      ctx.arc(r * 0.85, -r * 0.75, r * 0.36, 0.3, Math.PI * 1.8);
+      ctx.fill();
+    } else if (sp.id === 'hedgehog') {
+      ctx.fillStyle = '#582f0e';
+      drawStarPath(0, 0, 10, r * 1.18, r * 0.9);
+      ctx.fill();
+    }
+
+    // 顔ベース
+    ctx.fillStyle = sp.id === 'hedgehog' ? '#ede0d4' : sp.color;
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ぷっくり赤ほっぺ
+    ctx.fillStyle = 'rgba(255, 117, 143, 0.75)';
+    ctx.beginPath();
+    ctx.arc(-r * 0.55, r * 0.18, r * 0.22, 0, Math.PI * 2);
+    ctx.arc(r * 0.55, r * 0.18, r * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+
+    const lineCol = (sp.id === 'hedgehog' || sp.id === 'hamster') ? '#3e2723' : '#ffffff';
+    ctx.strokeStyle = lineCol;
+    ctx.fillStyle = lineCol;
+    ctx.lineWidth = Math.max(2.2, r * 0.14);
+    ctx.lineCap = 'round';
+
+    if (expr === 3) {
+      // サングラスドヤ顔
+      ctx.fillStyle = '#111827';
+      roundRect(-r * 0.72, -r * 0.36, r * 0.62, r * 0.4, 3);
+      ctx.fill();
+      roundRect(r * 0.1, -r * 0.36, r * 0.62, r * 0.4, 3);
+      ctx.fill();
+    } else if (expr === 1) {
+      // バッチリウインクドヤ顔
+      ctx.beginPath();
+      ctx.arc(-r * 0.34, -r * 0.12, r * 0.22, Math.PI, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(r * 0.34, -r * 0.14, r * 0.17, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // ニヤリ弧目
+      ctx.beginPath();
+      ctx.arc(-r * 0.34, -r * 0.1, r * 0.22, Math.PI, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(r * 0.34, -r * 0.1, r * 0.22, Math.PI, 0);
+      ctx.stroke();
+    }
+
+    // カラスのクチバシ or 得意げなニヤリ口
+    if (sp.id === 'crow') {
+      ctx.fillStyle = '#ffb703';
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.28, r * 0.08);
+      ctx.lineTo(r * 0.42, r * 0.22);
+      ctx.lineTo(-r * 0.05, r * 0.48);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.strokeStyle = lineCol;
+      ctx.beginPath();
+      ctx.arc(0, r * 0.2, r * 0.34, 0.1, Math.PI - 0.22);
+      ctx.stroke();
+    }
+
+    if (expr === 2) {
+      ctx.fillStyle = '#fde047';
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.48, -r * 0.82);
+      ctx.lineTo(-r * 0.36, -r * 1.32);
+      ctx.lineTo(0, -r * 0.98);
+      ctx.lineTo(r * 0.36, -r * 1.32);
+      ctx.lineTo(r * 0.48, -r * 0.82);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  // 欠陥1修正：中央を塞がず、左下の隅に小さなタグとして1秒だけ出てすぐ消える！
+  function drawSmallCornerTitle() {
+    const alpha = clamp(state.cornerTagTimer / 0.55, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.88;
+    const tx = 26;
+    const ty = H - 62;
+
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.strokeStyle = '#ffd166';
+    ctx.lineWidth = 3;
+    roundRect(tx, ty, 178, 36, 18);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#5c4033';
+    ctx.font = 'bold 17px "Hiragino Maru Gothic ProN", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ゆび を おいだす', tx + 89, ty + 19);
+    ctx.restore();
+  }
+
+  // =========================================================
+  // 図形描画ヘルパー
+  // =========================================================
+  function roundRect(x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+  }
+
+  function drawStarPath(cx, cy, spikes, outerR, innerR) {
+    let rot = (Math.PI / 2) * 3;
+    const step = Math.PI / spikes;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - outerR);
+    for (let i = 0; i < spikes; i++) {
+      ctx.lineTo(cx + Math.cos(rot) * outerR, cy + Math.sin(rot) * outerR);
+      rot += step;
+      ctx.lineTo(cx + Math.cos(rot) * innerR, cy + Math.sin(rot) * innerR);
+      rot += step;
+    }
+    ctx.closePath();
+  }
+
+  // =========================================================
+  // リサイズ・初期化・メインループ
+  // =========================================================
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.max(480, window.innerWidth);
+    H = Math.max(360, window.innerHeight);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    buildDeskLayout();
+
+    const desk = getDeskBounds();
+    for (const m of state.marbles) {
+      m.x = clamp(m.x, desk.left + 30, desk.right - 30);
+      m.y = clamp(m.y, desk.top + 30, desk.bottom - 30);
+    }
+    for (const a of state.animals) {
+      a.x = clamp(a.x, desk.left + 35, desk.right - 35);
+      a.y = clamp(a.y, desk.top + 35, desk.bottom - 35);
+    }
+  }
+
+  window.addEventListener('resize', resize);
+
+  resize();
+  initAmbientParticles();
+  ensureMarbleCount();
+  ensureAnimals();
+
+  let lastTime = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.033, Math.max(0.001, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
